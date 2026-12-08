@@ -275,6 +275,68 @@ pub struct ManagedContainer {
     pub kind: Option<String>,
 }
 
+const BUILDER_NAME: &str = "workspace-bounded";
+const BUILDER_NODE: &str = "workspace-bounded0";
+const BUILDER_CONTAINER: &str = "buildx_buildkit_workspace-bounded0";
+
+fn validate_builder_endpoint(raw: &str, socket: &str) -> Result<(), RuntimeError> {
+    let values = |key: &str| -> Vec<&str> {
+        raw.lines()
+            .filter_map(|line| line.trim().split_once(':'))
+            .filter(|(name, _)| *name == key)
+            .map(|(_, value)| value.trim())
+            .collect()
+    };
+
+    if values("Name") != [BUILDER_NAME, BUILDER_NODE]
+        || values("Driver") != ["docker-container"]
+        || values("Endpoint") != [socket]
+        || values("Status") != ["running"]
+    {
+        return Err(RuntimeError::Engine(
+            "workspace-bounded must be a running single-node docker-container builder on the dedicated socket".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn builder_identity(value: &Value) -> Result<(&str, u64), RuntimeError> {
+    let config = &value["HostConfig"];
+    let state = &value["State"];
+    let id = value["Id"].as_str().unwrap_or_default();
+    let pid = state["Pid"].as_u64().unwrap_or_default();
+
+    if value["Name"].as_str() != Some("/buildx_buildkit_workspace-bounded0")
+        || state["Running"].as_bool() != Some(true)
+        || id.len() != 64
+        || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || pid == 0
+        || config["Memory"].as_u64() != Some(2_147_483_648)
+        || config["MemorySwap"].as_u64() != Some(2_147_483_648)
+        || config["CpuPeriod"].as_u64() != Some(100_000)
+        || config["CpuQuota"].as_u64() != Some(200_000)
+    {
+        return Err(RuntimeError::Engine(
+            "workspace-bounded container must be running with 2 CPU, 2 GiB RAM and no swap".into(),
+        ));
+    }
+    Ok((id, pid))
+}
+
+fn builder_cgroup(raw: &str, id: &str) -> Result<String, RuntimeError> {
+    let path = raw
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .ok_or_else(|| RuntimeError::Engine("builder has no cgroup v2 path".into()))?;
+    validate_path(path)?;
+    if !path.ends_with(&format!("/docker-{id}.scope")) {
+        return Err(RuntimeError::Engine(
+            "builder PID is not in its dedicated systemd container scope".into(),
+        ));
+    }
+    Ok(format!("/sys/fs/cgroup{path}"))
+}
+
 /// Docker client bound to one explicit dedicated endpoint.
 #[derive(Debug, Clone)]
 pub struct Docker {
@@ -301,8 +363,66 @@ impl Docker {
         arguments
     }
 
+    /// Check the exact builder identity, its Docker configuration and live
+    /// kernel cgroup limits. A missing or misconfigured builder fails closed.
+    async fn verify_builder(&self) -> Result<(), RuntimeError> {
+        let raw = self
+            .host
+            .run(
+                &self.docker_path,
+                &self.arguments(vec![
+                    "buildx".to_owned(),
+                    "inspect".to_owned(),
+                    BUILDER_NAME.to_owned(),
+                ]),
+            )
+            .await?;
+        validate_builder_endpoint(&raw, &self.socket)?;
+
+        let raw = self
+            .host
+            .run(
+                &self.docker_path,
+                &self.arguments(vec![
+                    "inspect".to_owned(),
+                    "--type".to_owned(),
+                    "container".to_owned(),
+                    "--format".to_owned(),
+                    "{{json .}}".to_owned(),
+                    BUILDER_CONTAINER.to_owned(),
+                ]),
+            )
+            .await?;
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|error| RuntimeError::Protocol(format!("invalid builder inspect: {error}")))?;
+        let (id, pid) = builder_identity(&value)?;
+
+        let raw = self
+            .host
+            .run("/usr/bin/cat", &[format!("/proc/{pid}/cgroup")])
+            .await?;
+        let cgroup = builder_cgroup(&raw, id)?;
+        for (file, expected) in [
+            ("cpu.max", "200000 100000"),
+            ("memory.max", "2147483648"),
+            ("memory.swap.max", "0"),
+        ] {
+            let actual = self
+                .host
+                .run("/usr/bin/cat", &[format!("{cgroup}/{file}")])
+                .await?;
+            if actual.trim() != expected {
+                return Err(RuntimeError::Engine(format!(
+                    "builder kernel limit {file}: expected {expected}, got {}",
+                    actual.trim()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Build a trusted, server-generated context using the dedicated engine.
-    /// No legacy builder fallback: BuildKit must support step resource limits.
+    /// No fallback to the embedded, potentially unbounded BuildKit.
     pub async fn build_image(
         &self,
         context: &str,
@@ -312,24 +432,17 @@ impl Docker {
     ) -> Result<(), RuntimeError> {
         validate_reference(reference)?;
         let _guard = self.build_lock.lock().await;
+        self.verify_builder().await?;
         let mut args = vec![
             "buildx".to_owned(),
             "build".to_owned(),
             "--builder".to_owned(),
-            "default".to_owned(),
+            BUILDER_NAME.to_owned(),
             "--load".to_owned(),
             "--progress".to_owned(),
             "plain".to_owned(),
             "--network".to_owned(),
             "default".to_owned(),
-            "--resource".to_owned(),
-            "memory=2048m".to_owned(),
-            "--resource".to_owned(),
-            "memory-swap=2048m".to_owned(),
-            "--resource".to_owned(),
-            "cpu-period=100000".to_owned(),
-            "--resource".to_owned(),
-            "cpu-quota=200000".to_owned(),
             "--tag".to_owned(),
             reference.to_owned(),
             "--file".to_owned(),
@@ -968,6 +1081,55 @@ fn validate_env(key: &str, value: &str) -> Result<(), RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_builder_requires_one_exact_local_node() {
+        let socket = "unix:///run/user/1001/docker.sock";
+        let raw = format!(
+            "Name: workspace-bounded\nDriver: docker-container\nNodes:\nName: workspace-bounded0\nEndpoint: {socket}\nStatus: running\n"
+        );
+        assert!(validate_builder_endpoint(&raw, socket).is_ok());
+        assert!(validate_builder_endpoint(&raw.replace("docker-container", "docker"), socket).is_err());
+        assert!(validate_builder_endpoint(&raw, "unix:///var/run/docker.sock").is_err());
+        assert!(validate_builder_endpoint(&raw.replace("running", "stopped"), socket).is_err());
+        assert!(validate_builder_endpoint(&format!("{raw}Name: other\n"), socket).is_err());
+    }
+
+    #[test]
+    fn bounded_builder_rejects_unlimited_or_wrong_container() {
+        let id = "a".repeat(64);
+        let mut value = serde_json::json!({
+            "Id": id,
+            "Name": "/buildx_buildkit_workspace-bounded0",
+            "State": {"Running": true, "Pid": 123},
+            "HostConfig": {
+                "Memory": 2147483648_u64,
+                "MemorySwap": 2147483648_u64,
+                "CpuPeriod": 100000,
+                "CpuQuota": 200000
+            }
+        });
+        assert!(builder_identity(&value).is_ok());
+        for key in ["Memory", "MemorySwap", "CpuQuota", "CpuPeriod"] {
+            let mut unlimited = value.clone();
+            unlimited["HostConfig"][key] = serde_json::json!(0);
+            assert!(builder_identity(&unlimited).is_err());
+        }
+        value["State"]["Running"] = serde_json::json!(false);
+        assert!(builder_identity(&value).is_err());
+    }
+
+    #[test]
+    fn builder_cgroup_requires_the_exact_container_scope() {
+        let id = "a".repeat(64);
+        let raw = format!("0::/user.slice/docker-{id}.scope\n");
+        assert_eq!(
+            builder_cgroup(&raw, &id).unwrap(),
+            format!("/sys/fs/cgroup/user.slice/docker-{id}.scope")
+        );
+        assert!(builder_cgroup("0::/user.slice\n", &id).is_err());
+        assert!(builder_cgroup(&format!("0::/../docker-{id}.scope"), &id).is_err());
+    }
 
     fn spec() -> ContainerSpec {
         ContainerSpec {

@@ -43,6 +43,8 @@ level = "info"
 # docker_path = "/usr/bin/docker"
 # engine_name = "alxprgs-workspace"
 # socket = "unix:///run/user/1000/docker.sock"
+# Provision the workspace-bounded Buildx builder on this socket before runtime
+# acceptance; see docs/QUALITY.md (Bounded BuildKit). No fallback to default.
 # data_root = "/srv/alxprgs-workspace/data"
 # helper_path = "/srv/alxprgs-workspace/bin/workspace-helper"
 # quota_helper_path = "/usr/sbin/alxprgs-quota"

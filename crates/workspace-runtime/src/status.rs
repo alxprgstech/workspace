@@ -888,7 +888,7 @@ impl RuntimeMonitor {
                 "image.build",
                 true,
                 true,
-                "Buildx build and local image load succeeded",
+                "Bounded BuildKit cgroup verified; build and local image load succeeded",
             ),
             Err(error) => StatusCheck::new(
                 "image.build",
