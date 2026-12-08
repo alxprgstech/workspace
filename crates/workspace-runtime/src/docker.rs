@@ -7,7 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 use workspace_core::helper::MAX_PATH_BYTES;
 
 use crate::host::Host;
@@ -279,6 +281,7 @@ pub struct Docker {
     host: Host,
     socket: String,
     docker_path: String,
+    build_lock: Arc<Mutex<()>>,
 }
 
 impl Docker {
@@ -287,6 +290,7 @@ impl Docker {
             host,
             socket: settings.socket.clone(),
             docker_path: settings.docker_path.clone(),
+            build_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -307,17 +311,29 @@ impl Docker {
         timeout: Duration,
     ) -> Result<(), RuntimeError> {
         validate_reference(reference)?;
+        let _guard = self.build_lock.lock().await;
         let mut args = vec![
-            "buildx".to_owned(), "build".to_owned(),
-            "--builder".to_owned(), "default".to_owned(),
-            "--load".to_owned(), "--progress".to_owned(), "plain".to_owned(),
-            "--network".to_owned(), "default".to_owned(),
-            "--resource".to_owned(), "memory=2048m".to_owned(),
-            "--resource".to_owned(), "memory-swap=2048m".to_owned(),
-            "--resource".to_owned(), "cpu-period=100000".to_owned(),
-            "--resource".to_owned(), "cpu-quota=200000".to_owned(),
-            "--tag".to_owned(), reference.to_owned(),
-            "--file".to_owned(), format!("{context}/Dockerfile"),
+            "buildx".to_owned(),
+            "build".to_owned(),
+            "--builder".to_owned(),
+            "default".to_owned(),
+            "--load".to_owned(),
+            "--progress".to_owned(),
+            "plain".to_owned(),
+            "--network".to_owned(),
+            "default".to_owned(),
+            "--resource".to_owned(),
+            "memory=2048m".to_owned(),
+            "--resource".to_owned(),
+            "memory-swap=2048m".to_owned(),
+            "--resource".to_owned(),
+            "cpu-period=100000".to_owned(),
+            "--resource".to_owned(),
+            "cpu-quota=200000".to_owned(),
+            "--tag".to_owned(),
+            reference.to_owned(),
+            "--file".to_owned(),
+            format!("{context}/Dockerfile"),
         ];
         if no_cache {
             args.push("--no-cache".to_owned());
@@ -335,7 +351,11 @@ impl Docker {
         self.host
             .run(
                 &self.docker_path,
-                &self.arguments(vec!["image".to_owned(), "rm".to_owned(), reference.to_owned()]),
+                &self.arguments(vec![
+                    "image".to_owned(),
+                    "rm".to_owned(),
+                    reference.to_owned(),
+                ]),
             )
             .await
             .map(|_| ())

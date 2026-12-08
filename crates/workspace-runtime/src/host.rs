@@ -290,8 +290,7 @@ mod tests {
     fn rootless_command_preserves_service_identity_only() {
         let host = Host::new(&settings(RuntimeBackend::RootlessDocker));
         let command = host.command("/usr/bin/docker", &[]).unwrap();
-        let env: std::collections::BTreeMap<_, _> =
-            command.as_std().get_envs().collect();
+        let env: std::collections::BTreeMap<_, _> = command.as_std().get_envs().collect();
         for key in ["HOME", "XDG_RUNTIME_DIR"] {
             let expected = std::env::var_os(key);
             assert_eq!(
