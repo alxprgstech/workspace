@@ -329,12 +329,20 @@ fn builder_cgroup(raw: &str, id: &str) -> Result<String, RuntimeError> {
         .find_map(|line| line.strip_prefix("0::"))
         .ok_or_else(|| RuntimeError::Engine("builder has no cgroup v2 path".into()))?;
     validate_path(path)?;
-    if !path.ends_with(&format!("/docker-{id}.scope")) {
-        return Err(RuntimeError::Engine(
-            "builder PID is not in its dedicated systemd container scope".into(),
-        ));
-    }
-    Ok(format!("/sys/fs/cgroup{path}"))
+    // Docker may place its init process in a delegated child cgroup (/init).
+    // Check the container's own resource boundary, not the leaf cgroup.
+    let scope = format!("docker-{id}.scope");
+    let components: Vec<_> = path.split('/').collect();
+    let index = components
+        .iter()
+        .position(|part| *part == scope.as_str())
+        .ok_or_else(|| {
+            RuntimeError::Engine(
+                "builder PID is not in its dedicated systemd container scope".into(),
+            )
+        })?;
+    let boundary = components[..=index].join("/");
+    Ok(format!("/sys/fs/cgroup{boundary}"))
 }
 
 /// Docker client bound to one explicit dedicated endpoint.
@@ -1129,6 +1137,18 @@ mod tests {
             builder_cgroup(&raw, &id).unwrap(),
             format!("/sys/fs/cgroup/user.slice/docker-{id}.scope")
         );
+        for suffix in ["/init", "/init/nested"] {
+            let raw = format!("0::/user.slice/docker-{id}.scope{suffix}\n");
+            assert_eq!(
+                builder_cgroup(&raw, &id).unwrap(),
+                format!("/sys/fs/cgroup/user.slice/docker-{id}.scope")
+            );
+        }
+        let wrong_scope = format!("0::/user.slice/docker-{id}.scope-fake/init\n");
+        assert!(builder_cgroup(&wrong_scope, &id).is_err());
+        let wrong_id = "b".repeat(64);
+        let wrong_scope = format!("0::/user.slice/docker-{wrong_id}.scope/init\n");
+        assert!(builder_cgroup(&wrong_scope, &id).is_err());
         assert!(builder_cgroup("0::/user.slice\n", &id).is_err());
         assert!(builder_cgroup(&format!("0::/../docker-{id}.scope"), &id).is_err());
     }
