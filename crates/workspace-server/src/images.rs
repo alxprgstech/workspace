@@ -32,6 +32,7 @@ pub const DEBIAN_BASE: &str =
 pub const RUST_BASE: &str = "rust:1.100-slim";
 
 const MANIFESTS: &str = include_str!("../../../images/manifests.toml");
+const PLAYWRIGHT_LOCK: &str = include_str!("../../../images/playwright-package-lock.json");
 
 /// Longest a single trusted build may take.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -50,6 +51,12 @@ pub struct Manifests {
     python: Recipe,
     ffmpeg: Recipe,
     nodejs: NodeRecipe,
+    playwright: PlaywrightRecipe,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaywrightRecipe {
+    version: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,6 +138,7 @@ impl ImageBuilder {
         let sorted: BTreeSet<&str> = modules.iter().map(String::as_str).collect();
 
         let nodejs = sorted.contains("nodejs");
+        let playwright = sorted.contains("playwright");
         let mut canonical = format!(
             "alxprgs-workspace-image-v1|{}|{}",
             DEBIAN_BASE,
@@ -142,6 +150,11 @@ impl ImageBuilder {
             // by the compiled manifest and explicit renderer revision.
             canonical.push_str("|nodejs-v1|");
             canonical.push_str(MANIFESTS);
+        }
+
+        if playwright {
+            canonical.push_str("|playwright-v1|");
+            canonical.push_str(PLAYWRIGHT_LOCK);
         }
 
         hex(&crate::crypto::hash_handle(&canonical))
@@ -395,6 +408,10 @@ pub fn render_dockerfile(recipes: &Manifests, modules: &[String]) -> Result<Stri
         ));
     }
 
+    if requested.contains("playwright") && !requested.contains("nodejs") {
+        return Err(ImageError::Invalid("playwright requires nodejs".into()));
+    }
+
     let mut packages: BTreeSet<&str> = BTreeSet::new();
 
     packages.extend(recipes.base.packages.iter().map(String::as_str));
@@ -461,6 +478,34 @@ pub fn render_dockerfile(recipes: &Manifests, modules: &[String]) -> Result<Stri
         ));
     }
 
+    if requested.contains("playwright") {
+        let version = &recipes.playwright.version;
+        // The lock fixes npm package integrity and the Playwright package
+        // selects its matching Chromium revision. Browser archives are fetched
+        // by the upstream installer; no project-controlled installer is used.
+        let package = serde_json::json!({
+            "name": "workspace-playwright",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": {"@playwright/test": version}
+        });
+        dockerfile.push_str(&format!(
+            "ENV PLAYWRIGHT_BROWSERS_PATH=/opt/workspace-playwright/browsers\n\
+             ENV PLAYWRIGHT_SKIP_BROWSER_GC=1\n\
+             RUN set -eu; mkdir -p /opt/workspace-playwright; \\\n\
+             \x20   cd /opt/workspace-playwright; \\\n\
+             \x20   printf '%s\\n' '{package}' > package.json; \\\n\
+             \x20   printf '%s\\n' '{lock}' > package-lock.json; \\\n\
+             \x20   npm ci --ignore-scripts --omit=optional --no-audit --no-fund --cache /tmp/workspace-npm; \\\n\
+             \x20   node node_modules/@playwright/test/cli.js install --with-deps chromium; \\\n\
+             \x20   node node_modules/@playwright/test/cli.js --version; \\\n\
+             \x20   ln -s /opt/workspace-playwright/node_modules/@playwright/test/cli.js /usr/local/bin/playwright; \\\n\
+             \x20   rm -rf /tmp/workspace-npm /var/lib/apt/lists/*\n\
+             ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1\n",
+            lock = PLAYWRIGHT_LOCK.trim(),
+        ));
+    }
+
     // A stable, non-secret user descriptor keeps the image reproducible.
     dockerfile.push_str("ENV LANG=C.UTF-8\n");
 
@@ -480,6 +525,7 @@ pub fn module_versions() -> Result<Vec<(String, String)>, ImageError> {
         ("ffmpeg".to_owned(), recipes.ffmpeg.version),
         ("rust".to_owned(), "1.100.0".to_owned()),
         ("nodejs".to_owned(), recipes.nodejs.version),
+        ("playwright".to_owned(), recipes.playwright.version),
     ])
 }
 
@@ -529,6 +575,19 @@ mod tests {
     }
 
     #[test]
+    fn playwright_recipe_uses_locked_matching_browser() {
+        let recipe = recipes();
+        let modules = ["base", "nodejs", "playwright"].map(str::to_owned);
+        let dockerfile = render_dockerfile(&recipe, &modules).unwrap();
+        assert!(dockerfile.contains("install --with-deps chromium"));
+        assert!(dockerfile.contains("PLAYWRIGHT_BROWSERS_PATH=/opt/workspace-playwright/browsers"));
+        assert!(dockerfile.contains("npm ci --ignore-scripts"));
+        assert!(dockerfile.contains("sha512-IaYGml/"));
+        assert!(dockerfile.contains("1.64.1"));
+        assert!(render_dockerfile(&recipe, &["playwright".to_owned()]).is_err());
+    }
+
+    #[test]
     fn unsupported_modules_fail_closed() {
         assert!(render_dockerfile(&recipes(), &["whisper-vad".to_owned()]).is_err());
     }
@@ -547,7 +606,9 @@ mod tests {
     fn every_advertised_module_has_a_version() {
         let versions = module_versions().unwrap();
 
-        for id in ["base", "git", "cpp", "python", "ffmpeg", "rust", "nodejs"] {
+        for id in [
+            "base", "git", "cpp", "python", "ffmpeg", "rust", "nodejs", "playwright",
+        ] {
             assert!(
                 versions.iter().any(|(module, _)| module == id),
                 "missing {id}"

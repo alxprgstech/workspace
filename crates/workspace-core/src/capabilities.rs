@@ -89,6 +89,15 @@ pub const MODULES: &[Module] = &[
         available: true,
     },
     Module {
+        id: "playwright",
+        name: "Playwright",
+        description: "Playwright 1.64.1 and matching Chromium for trusted headless browser tests.",
+        version: "1.64.1",
+        tools: &["playwright", "Chromium"],
+        depends_on: &["nodejs"],
+        available: true,
+    },
+    Module {
         id: "ffmpeg",
         name: "FFmpeg",
         description: "FFmpeg and FFprobe.",
@@ -228,6 +237,7 @@ mod tests {
             "git",
             "python",
             "nodejs",
+            "playwright",
             "ffmpeg",
             "whisper-vad",
         ] {
@@ -277,6 +287,15 @@ mod tests {
         assert_eq!(
             canonical_ids(&modules),
             vec!["base".to_owned(), "nodejs".to_owned()]
+        );
+    }
+
+    #[test]
+    fn playwright_resolves_nodejs_and_base() {
+        let modules = resolve(&["playwright".to_owned()]).unwrap();
+        assert_eq!(
+            canonical_ids(&modules),
+            vec!["base".to_owned(), "nodejs".to_owned(), "playwright".to_owned()]
         );
     }
 

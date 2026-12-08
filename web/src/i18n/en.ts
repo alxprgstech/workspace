@@ -314,6 +314,7 @@ export const en = {
   'settings.module.cpp': 'C and C++ toolchain with CMake and Ninja.',
   'settings.module.python': 'Python runtime with pip and common libraries.',
   'settings.module.nodejs': 'Node.js LTS with npm and npx for JavaScript and TypeScript.',
+  'settings.module.playwright': 'Playwright and matching Chromium for headless tests.',
   'settings.module.ffmpeg': 'FFmpeg and FFprobe for media processing.',
   'settings.module.whisper-vad': 'Speech detection, not installed.',
 
