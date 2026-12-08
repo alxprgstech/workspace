@@ -310,6 +310,7 @@ export const ru: Messages = {
   'settings.module.rust': 'Rust toolchain с cargo, clippy и rustfmt.',
   'settings.module.cpp': 'C и C++ с CMake и Ninja.',
   'settings.module.python': 'Python с pip и основными библиотеками.',
+  'settings.module.nodejs': 'Node.js LTS с npm и npx для JavaScript и TypeScript.',
   'settings.module.ffmpeg': 'FFmpeg и FFprobe для обработки медиа.',
   'settings.module.whisper-vad': 'Определение речи, не установлен.',
 

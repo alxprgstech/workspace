@@ -174,3 +174,50 @@ async fn builds_the_rust_toolchain_image() {
     assert!(stdout.contains("Python 3"), "{stdout}");
     assert!(stdout.contains("ffmpeg version"), "{stdout}");
 }
+
+#[tokio::test]
+#[ignore = "builds a real Node.js image on the dedicated runtime"]
+async fn builds_and_runs_nodejs() {
+    let directory = tempfile::tempdir().unwrap();
+    let (monitor, builder) = builder(directory.path()).await;
+    let modules = vec!["base".to_owned(), "nodejs".to_owned()];
+    let image = builder.ensure(&modules).await.expect("build");
+    let again = builder.ensure(&modules).await.expect("cached build");
+    assert_eq!(image.image_id, again.image_id);
+
+    let docker = monitor.docker().cloned().expect("docker");
+    let staging = format!(
+        "{}/staging",
+        monitor.settings().expect("settings").data_root
+    );
+    let spec = ContainerSpec {
+        name: "alxprgs-image-test-node-0001".into(),
+        image: image.reference,
+        labels: vec![],
+        workspace_dir: staging,
+        cache_dir: None,
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "set -eu; node --version; npm --version; npx --version; \
+             node -e 'if (2 + 2 !== 4) process.exit(1); console.log(\"NODE_OK\")'"
+                .into(),
+        ],
+        env: vec![("HOME".into(), "/tmp".into())],
+        cpu_millis: 500,
+        memory_mib: 512,
+        pids: 64,
+        tmpfs_mib: 64,
+        network: workspace_runtime::docker::Network::None,
+        extra_mounts: Vec::new(),
+    };
+    let run = docker
+        .run_attached(&spec, Duration::from_secs(120))
+        .await
+        .expect("run");
+    let _ = docker.remove(&spec.name).await;
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(run.exit_code, 0, "{stdout}");
+    assert!(stdout.contains("v24.23.0"), "{stdout}");
+    assert!(stdout.contains("NODE_OK"), "{stdout}");
+}

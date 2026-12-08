@@ -80,6 +80,15 @@ pub const MODULES: &[Module] = &[
         available: true,
     },
     Module {
+        id: "nodejs",
+        name: "Node.js",
+        description: "Node.js LTS, npm and npx for JavaScript and TypeScript projects.",
+        version: "24.23.0",
+        tools: &["node", "npm", "npx"],
+        depends_on: &["base"],
+        available: true,
+    },
+    Module {
         id: "ffmpeg",
         name: "FFmpeg",
         description: "FFmpeg and FFprobe.",
@@ -218,6 +227,7 @@ mod tests {
             "cpp",
             "git",
             "python",
+            "nodejs",
             "ffmpeg",
             "whisper-vad",
         ] {
@@ -258,6 +268,15 @@ mod tests {
         assert_eq!(
             canonical_ids(&modules),
             vec!["base".to_owned(), "rust".to_owned()]
+        );
+    }
+
+    #[test]
+    fn nodejs_is_an_independent_capability() {
+        let modules = resolve(&["nodejs".to_owned()]).unwrap();
+        assert_eq!(
+            canonical_ids(&modules),
+            vec!["base".to_owned(), "nodejs".to_owned()]
         );
     }
 

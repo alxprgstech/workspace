@@ -54,6 +54,14 @@ pub struct Manifests {
     cpp: Recipe,
     python: Recipe,
     ffmpeg: Recipe,
+    nodejs: NodeRecipe,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeRecipe {
+    version: String,
+    linux_x64_sha256: String,
+    linux_arm64_sha256: String,
 }
 
 #[derive(Debug, Error)]
@@ -134,11 +142,19 @@ impl ImageBuilder {
     pub fn cache_key(modules: &[String]) -> String {
         let sorted: BTreeSet<&str> = modules.iter().map(String::as_str).collect();
 
-        let canonical = format!(
+        let nodejs = sorted.contains("nodejs");
+        let mut canonical = format!(
             "alxprgs-workspace-image-v1|{}|{}",
             DEBIAN_BASE,
             sorted.into_iter().collect::<Vec<_>>().join(",")
         );
+
+        if nodejs {
+            // Keep existing module caches unchanged; Node recipes are versioned
+            // by the compiled manifest and explicit renderer revision.
+            canonical.push_str("|nodejs-v1|");
+            canonical.push_str(MANIFESTS);
+        }
 
         hex(&crate::crypto::hash_handle(&canonical))
     }
@@ -455,6 +471,29 @@ pub fn render_dockerfile(recipes: &Manifests, modules: &[String]) -> Result<Stri
         );
     }
 
+    if requested.contains("nodejs") {
+        let node = &recipes.nodejs;
+        let version = &node.version;
+        // Only compiled-in, explicitly checksum-pinned release archives.
+        dockerfile.push_str(&format!(
+            "RUN set -eu; \\\n\
+             \x20   case \"$(dpkg --print-architecture)\" in \\\n\
+             \x20     amd64) arch=x64; checksum={x64} ;; \\\n\
+             \x20     arm64) arch=arm64; checksum={arm64} ;; \\\n\
+             \x20     *) echo 'unsupported Node.js architecture' >&2; exit 1 ;; \\\n\
+             \x20   esac; \\\n\
+             \x20   archive=node-v{version}-linux-$arch.tar.xz; \\\n\
+             \x20   curl --fail --silent --show-error --location --proto '=https' \\\n\
+             \x20     https://nodejs.org/dist/v{version}/$archive -o /tmp/$archive; \\\n\
+             \x20   echo \"$checksum  /tmp/$archive\" | sha256sum -c -; \\\n\
+             \x20   tar -xJf /tmp/$archive -C /usr/local --strip-components=1 --no-same-owner; \\\n\
+             \x20   rm /tmp/$archive; \\\n\
+             \x20   node --version && npm --version && npx --version\n",
+            x64 = node.linux_x64_sha256,
+            arm64 = node.linux_arm64_sha256,
+        ));
+    }
+
     // A stable, non-secret user descriptor keeps the image reproducible.
     dockerfile.push_str("ENV LANG=C.UTF-8\n");
 
@@ -473,6 +512,7 @@ pub fn module_versions() -> Result<Vec<(String, String)>, ImageError> {
         ("python".to_owned(), recipes.python.version),
         ("ffmpeg".to_owned(), recipes.ffmpeg.version),
         ("rust".to_owned(), "1.100.0".to_owned()),
+        ("nodejs".to_owned(), recipes.nodejs.version),
     ])
 }
 
@@ -505,6 +545,23 @@ mod tests {
     }
 
     #[test]
+    fn nodejs_recipe_pins_both_linux_archives() {
+        let recipe = recipes();
+        let dockerfile =
+            render_dockerfile(&recipe, &["base".to_owned(), "nodejs".to_owned()]).unwrap();
+
+        assert!(dockerfile.contains("https://nodejs.org/dist/v24.23.0/"));
+        assert!(dockerfile.contains(&recipe.nodejs.linux_x64_sha256));
+        assert!(dockerfile.contains(&recipe.nodejs.linux_arm64_sha256));
+        assert!(dockerfile.contains("sha256sum -c -"));
+        assert!(dockerfile.contains("node --version && npm --version && npx --version"));
+        assert!(!dockerfile.contains("playwright"));
+
+        let base = render_dockerfile(&recipe, &["base".to_owned()]).unwrap();
+        assert!(!base.contains("nodejs.org"));
+    }
+
+    #[test]
     fn unsupported_modules_fail_closed() {
         assert!(render_dockerfile(&recipes(), &["whisper-vad".to_owned()]).is_err());
     }
@@ -523,7 +580,7 @@ mod tests {
     fn every_advertised_module_has_a_version() {
         let versions = module_versions().unwrap();
 
-        for id in ["base", "git", "cpp", "python", "ffmpeg", "rust"] {
+        for id in ["base", "git", "cpp", "python", "ffmpeg", "rust", "nodejs"] {
             assert!(
                 versions.iter().any(|(module, _)| module == id),
                 "missing {id}"
