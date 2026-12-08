@@ -297,6 +297,50 @@ impl Docker {
         arguments
     }
 
+    /// Build a trusted, server-generated context using the dedicated engine.
+    /// No legacy builder fallback: BuildKit must support step resource limits.
+    pub async fn build_image(
+        &self,
+        context: &str,
+        reference: &str,
+        no_cache: bool,
+        timeout: Duration,
+    ) -> Result<(), RuntimeError> {
+        validate_reference(reference)?;
+        let mut args = vec![
+            "buildx".to_owned(), "build".to_owned(),
+            "--builder".to_owned(), "default".to_owned(),
+            "--load".to_owned(), "--progress".to_owned(), "plain".to_owned(),
+            "--network".to_owned(), "default".to_owned(),
+            "--resource".to_owned(), "memory=2048m".to_owned(),
+            "--resource".to_owned(), "memory-swap=2048m".to_owned(),
+            "--resource".to_owned(), "cpu-period=100000".to_owned(),
+            "--resource".to_owned(), "cpu-quota=200000".to_owned(),
+            "--tag".to_owned(), reference.to_owned(),
+            "--file".to_owned(), format!("{context}/Dockerfile"),
+        ];
+        if no_cache {
+            args.push("--no-cache".to_owned());
+        }
+        args.push(context.to_owned());
+        self.host
+            .run_with_timeout(&self.docker_path, &self.arguments(args), timeout)
+            .await
+            .map(|_| ())
+    }
+
+    /// Remove only the named, temporary acceptance image tag.
+    pub(crate) async fn remove_probe_image(&self, reference: &str) -> Result<(), RuntimeError> {
+        validate_reference(reference)?;
+        self.host
+            .run(
+                &self.docker_path,
+                &self.arguments(vec!["image".to_owned(), "rm".to_owned(), reference.to_owned()]),
+            )
+            .await
+            .map(|_| ())
+    }
+
     /// Direct engine query. Never cached here; callers decide about caching.
     pub async fn info(&self) -> Result<EngineInfo, RuntimeError> {
         let raw = self

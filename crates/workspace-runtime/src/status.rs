@@ -784,6 +784,7 @@ impl RuntimeMonitor {
         };
 
         checks.push(self.image_check(docker, settings).await);
+        checks.push(self.build_probe(docker, helper, settings).await);
 
         checks.push(self.quota_probe(host, helper, settings).await);
 
@@ -823,6 +824,59 @@ impl RuntimeMonitor {
                 false,
                 format!("cannot inspect images: {error}"),
             ),
+        }
+    }
+
+    /// Exercise the exact image build transport before declaring execution ready.
+    async fn build_probe(
+        &self,
+        docker: &Docker,
+        helper: &Helper,
+        settings: &RuntimeSettings,
+    ) -> StatusCheck {
+        let id = Uuid::new_v4().to_string();
+        let path = format!("build-probe-{id}");
+        let context = format!("{}/{}", settings.data_root, path);
+        let reference = format!("alxprgs-workspace/build-probe:{id}");
+
+        let result = async {
+            helper.call(
+                workspace_core::helper::Operation::Mkdir {
+                    root: settings.data_root.clone(),
+                    path: path.clone(),
+                    parents: true,
+                },
+                &[],
+            ).await?;
+            let recipe = format!("FROM {}\nRUN true\n", settings.base_image);
+            helper.call(
+                workspace_core::helper::Operation::Write {
+                    root: context.clone(),
+                    path: "Dockerfile".into(),
+                    create_parents: false,
+                    replace: true,
+                    expected_sha256: None,
+                },
+                recipe.as_bytes(),
+            ).await?;
+            docker.build_image(&context, &reference, true, Duration::from_secs(120)).await?;
+            docker.image_id(&reference).await?;
+            Ok::<(), RuntimeError>(())
+        }.await;
+
+        let _ = docker.remove_probe_image(&reference).await;
+        let _ = helper.call(
+            workspace_core::helper::Operation::Remove {
+                root: settings.data_root.clone(),
+                path,
+                recursive: true,
+            },
+            &[],
+        ).await;
+
+        match result {
+            Ok(()) => StatusCheck::new("image.build", true, true, "Buildx build and local image load succeeded"),
+            Err(error) => StatusCheck::new("image.build", true, false, format!("Buildx probe failed: {error}")),
         }
     }
 
