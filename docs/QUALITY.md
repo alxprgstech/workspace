@@ -155,3 +155,33 @@ does not invalidate the code evidence, but any code change does.
 
 
 
+
+## Bounded BuildKit
+
+Before runtime acceptance, provision the dedicated single-node builder as the
+runtime Linux user (inside the dedicated WSL distribution on Windows). Use the
+exact socket from runtime configuration, never the default host engine.
+
+```bash
+export HOME=/home/workspace
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+SOCKET=unix://$XDG_RUNTIME_DIR/docker.sock
+docker --host "$SOCKET" buildx create --name workspace-bounded \\
+  --driver docker-container --driver-opt memory=2g \\
+  --driver-opt memory-swap=2g --driver-opt cpu-period=100000 \\
+  --driver-opt cpu-quota=200000 "$SOCKET"
+docker --host "$SOCKET" buildx inspect workspace-bounded --bootstrap
+```
+
+Only create the builder if it does not exist. Inspect an existing builder; do
+not overwrite a differently configured instance or switch the default builder.
+If it is stopped after a reboot, the administrator must bootstrap it on the
+same dedicated socket. The service never creates or selects an unbounded
+fallback. Both readiness and each trusted image build check the local endpoint,
+container configuration and live cgroup v2 CPU, memory and swap limits before
+building. The systemd cgroup driver is required. Verify with a harmless RUN
+step that the executor is a descendant of the builder container's cgroup.
+
+The limits bound the BuildKit daemon and descendants, not all Docker engine
+import/export overhead or disk cache. Cache GC, image pinning for provisioning,
+and aggregate host budgets are separate deployment concerns (issue #20).

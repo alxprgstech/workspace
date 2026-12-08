@@ -158,8 +158,15 @@ impl Host {
                 command
                     .env_clear()
                     .env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
-                    .env("HOME", "/root")
                     .args(args);
+
+                // Keep only the service identity's environment. Docker CLI
+                // plugin discovery uses HOME; never substitute root's home.
+                for key in ["HOME", "XDG_RUNTIME_DIR"] {
+                    if let Some(value) = std::env::var_os(key) {
+                        command.env(key, value);
+                    }
+                }
 
                 command
             }
@@ -277,6 +284,22 @@ mod tests {
             host.command("/usr/bin/systemctl", &["--user".into()])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn rootless_command_preserves_service_identity_only() {
+        let host = Host::new(&settings(RuntimeBackend::RootlessDocker));
+        let command = host.command("/usr/bin/docker", &[]).unwrap();
+        let env: std::collections::BTreeMap<_, _> = command.as_std().get_envs().collect();
+        for key in ["HOME", "XDG_RUNTIME_DIR"] {
+            let expected = std::env::var_os(key);
+            assert_eq!(
+                env.get(std::ffi::OsStr::new(key)).copied().flatten(),
+                expected.as_deref()
+            );
+        }
+        assert!(!env.contains_key(std::ffi::OsStr::new("DOCKER_HOST")));
+        assert!(!env.contains_key(std::ffi::OsStr::new("DOCKER_CONFIG")));
     }
 
     #[test]

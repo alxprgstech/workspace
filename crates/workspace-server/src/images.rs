@@ -19,7 +19,6 @@ use tokio::sync::Mutex;
 use workspace_core::helper::Operation;
 use workspace_runtime::Helper;
 use workspace_runtime::docker::Docker;
-use workspace_runtime::host::Host;
 use workspace_runtime::status::RuntimeMonitor;
 
 use crate::storage;
@@ -36,10 +35,6 @@ const MANIFESTS: &str = include_str!("../../../images/manifests.toml");
 
 /// Longest a single trusted build may take.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(1800);
-
-/// Memory and CPU limits applied to the build container.
-const BUILD_MEMORY: &str = "2048m";
-const BUILD_CPU_QUOTA: &str = "200000";
 
 #[derive(Debug, Deserialize)]
 pub struct Recipe {
@@ -106,11 +101,9 @@ pub struct BuiltImage {
 /// Builder bound to one runtime and one data set.
 pub struct ImageBuilder {
     docker: Docker,
-    host: Host,
     helper: Helper,
     data_dir: PathBuf,
     data_root: String,
-    socket: String,
     build_lock: Mutex<()>,
 }
 
@@ -123,17 +116,12 @@ impl ImageBuilder {
                 .docker()
                 .cloned()
                 .ok_or(ImageError::RuntimeUnavailable)?,
-            host: monitor
-                .host()
-                .cloned()
-                .ok_or(ImageError::RuntimeUnavailable)?,
             helper: monitor
                 .helper()
                 .cloned()
                 .ok_or(ImageError::RuntimeUnavailable)?,
             data_dir,
             data_root: settings.data_root.clone(),
-            socket: settings.socket.clone(),
             build_lock: Mutex::new(()),
         })
     }
@@ -161,15 +149,10 @@ impl ImageBuilder {
 
     /// Ensure an image exists for these modules.
     pub async fn ensure(&self, modules: &[String]) -> Result<BuiltImage, ImageError> {
+        let _guard = self.build_lock.lock().await;
         let recipe = self.recipe()?;
         let dockerfile = render_dockerfile(&recipe, modules)?;
         let key = Self::cache_key(modules);
-
-        if let Some(image) = self.cached(&key).await? {
-            return Ok(image);
-        }
-
-        let _guard = self.build_lock.lock().await;
 
         if let Some(image) = self.cached(&key).await? {
             return Ok(image);
@@ -213,9 +196,12 @@ impl ImageBuilder {
                     "an image build for this module set is already running".into(),
                 ));
             }
+            // A failed build is retryable on the next explicit request.
+            // The build lock serializes lookup and retry.
+            "failed" => return Ok(None),
             _ => {
                 return Err(ImageError::Build(
-                    error.unwrap_or_else(|| "the previous build failed".into()),
+                    error.unwrap_or_else(|| "unknown image build state".into()),
                 ));
             }
         }
@@ -294,27 +280,8 @@ impl ImageBuilder {
 
         let temporary = format!("alxprgs-workspace/{key}:latest");
 
-        let arguments = vec![
-            "--host".to_owned(),
-            self.socket.clone(),
-            "build".to_owned(),
-            "--progress".to_owned(),
-            "plain".to_owned(),
-            "--network".to_owned(),
-            "default".to_owned(),
-            "--memory".to_owned(),
-            BUILD_MEMORY.to_owned(),
-            "--cpu-quota".to_owned(),
-            BUILD_CPU_QUOTA.to_owned(),
-            "--tag".to_owned(),
-            temporary.clone(),
-            "--file".to_owned(),
-            format!("{context}/Dockerfile"),
-            context,
-        ];
-
-        self.host
-            .run_with_timeout("/usr/bin/docker", &arguments, BUILD_TIMEOUT)
+        self.docker
+            .build_image(&context, &temporary, false, BUILD_TIMEOUT)
             .await
             .map_err(|error| ImageError::Build(error.to_string()))?;
 
