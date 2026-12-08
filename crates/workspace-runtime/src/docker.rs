@@ -1089,7 +1089,9 @@ mod tests {
             "Name: workspace-bounded\nDriver: docker-container\nNodes:\nName: workspace-bounded0\nEndpoint: {socket}\nStatus: running\n"
         );
         assert!(validate_builder_endpoint(&raw, socket).is_ok());
-        assert!(validate_builder_endpoint(&raw.replace("docker-container", "docker"), socket).is_err());
+        assert!(
+            validate_builder_endpoint(&raw.replace("docker-container", "docker"), socket).is_err()
+        );
         assert!(validate_builder_endpoint(&raw, "unix:///var/run/docker.sock").is_err());
         assert!(validate_builder_endpoint(&raw.replace("running", "stopped"), socket).is_err());
         assert!(validate_builder_endpoint(&format!("{raw}Name: other\n"), socket).is_err());
