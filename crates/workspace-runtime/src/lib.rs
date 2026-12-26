@@ -10,6 +10,7 @@
 //! 2. Nothing here builds a shell command. Every invocation is a fixed program
 //!    with fixed arguments; user input never reaches a shell.
 
+pub mod build_progress;
 pub mod docker;
 pub mod helper;
 pub mod host;

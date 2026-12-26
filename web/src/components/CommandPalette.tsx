@@ -38,6 +38,7 @@ const PAGE_ICONS: Record<PageId, LucideIcon> = {
   jobs: Terminal,
   files: FileIcon,
   artifacts: Database,
+  'dependency-cache': Database,
   settings: Settings,
   updates: RefreshCw,
 }
@@ -47,6 +48,7 @@ const PAGE_KEYS: Array<{ page: PageId; key: MessageKey }> = [
   { page: 'workspaces', key: 'nav.workspaces' },
   { page: 'jobs', key: 'nav.jobs' },
   { page: 'files', key: 'nav.files' },
+  { page: 'dependency-cache', key: 'nav.dependencyCache' },
   { page: 'artifacts', key: 'nav.artifacts' },
   { page: 'settings', key: 'nav.settings' },
   { page: 'updates', key: 'nav.updates' },

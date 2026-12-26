@@ -25,6 +25,7 @@ pub struct GatewayServices {
     pub downloader: Option<Arc<crate::import::Downloader>>,
     pub artifacts: Option<Arc<crate::artifacts::Artifacts>>,
     pub jobs: Option<Arc<crate::jobs::Executor>>,
+    pub dependency_cache: Option<Arc<crate::dependency_cache::Cache>>,
 }
 
 impl GatewayServices {
@@ -42,6 +43,7 @@ impl GatewayServices {
             files: None,
             artifacts: None,
             downloader: None,
+            dependency_cache: None,
         }
     }
 }

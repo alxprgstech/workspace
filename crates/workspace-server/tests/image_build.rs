@@ -242,7 +242,10 @@ const http = require('node:http');
     let browser;
     try {
         await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-        browser = await chromium.launch({ headless: true });
+        // This fixture serves only a synthetic loopback page with outer
+        // rootless Docker isolation, network none and unchanged seccomp.
+        // UID 0 inside the container cannot use Chromium's own sandbox.
+        browser = await chromium.launch({ headless: true, chromiumSandbox: false });
         const page = await browser.newPage();
         await page.goto('http://127.0.0.1:' + server.address().port);
         if (await page.locator('h1').textContent() !== 'Workspace OK') throw Error('unexpected page');

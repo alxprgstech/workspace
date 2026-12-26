@@ -89,7 +89,50 @@ pub fn definitions() -> Vec<Definition> {
         "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     });
 
+    let package_properties = json!({"ecosystem":{"enum":["npm","cargo","pip"]},"name":{"type":"string"},"version":{"type":"string"},"url":{"type":"string"},"integrity":{"type":"string"},"platform":{"type":"string"}});
+    let package_required = [
+        "ecosystem",
+        "name",
+        "version",
+        "url",
+        "integrity",
+        "platform",
+    ];
     vec![
+        tool(
+            "dependency_cache_stats",
+            "Read public verified dependency cache statistics.",
+            no_arguments(),
+            "workspace:read",
+            true,
+        ),
+        tool(
+            "dependency_cache_list",
+            "List public package records, never workspace installation data.",
+            object(
+                json!({"ecosystem":{"type":"string"},"q":{"type":"string"},"id":{"type":"string"},"sort":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}}),
+                &[],
+            ),
+            "workspace:read",
+            true,
+        ),
+        tool(
+            "dependency_cache_check",
+            "Check a package against the exact lockfile integrity.",
+            object(package_properties.clone(), &package_required),
+            "workspace:read",
+            true,
+        ),
+        tool(
+            "dependency_cache_prepare",
+            "Copy a verified public registry artifact to an authorized workspace; fetch only on cache miss. Does not install or extract.",
+            object(
+                json!({"workspace_id":workspace_id.clone(),"path":{"type":"string"},"package":{"type":"object","properties":package_properties,"required":package_required,"additionalProperties":false}}),
+                &["workspace_id", "path", "package"],
+            ),
+            "files:import",
+            false,
+        ),
         tool(
             "server_info",
             "Read-only build and runtime information for this Workspace instance.",
@@ -142,6 +185,23 @@ pub fn definitions() -> Vec<Definition> {
             object(
                 json!({"workspace_id": workspace_id.clone()}),
                 &["workspace_id"],
+            ),
+            "workspace:read",
+            true,
+        ),
+        tool(
+            "build_status",
+            "Read the calling owner's image preparation status; use the build_id returned by workspace_info.",
+            object(json!({"build_id":workspace_id.clone()}), &["build_id"]),
+            "workspace:read",
+            true,
+        ),
+        tool(
+            "build_logs",
+            "Read bounded, redacted BuildKit events. Offsets count events, not bytes.",
+            object(
+                json!({"build_id":workspace_id.clone(),"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}}),
+                &["build_id"],
             ),
             "workspace:read",
             true,

@@ -1,0 +1,68 @@
+name: linux-package
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional x.y.z (must equal Cargo version)"
+        type: string
+        required: false
+      sign:
+        description: "Sign with production key (protected signing environment required)"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Configure this protected environment with required owner review and
+    # allowed refs before storing any production key in it.
+    environment: ${{ inputs.sign && 'release-signing' || 'release-test' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Pin repository toolchain
+        run: |
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+      - name: Compile without signing secret
+        env:
+          PACKAGE_VERSION: ${{ inputs.version }}
+          EXPECTED_COMMIT: ${{ github.sha }}
+          EXPECTED_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: bash scripts/build-linux-release.sh build
+      - name: Package and verify signed Linux package
+        env:
+          PACKAGE_VERSION: ${{ inputs.version }}
+          PACKAGE_SIGN: ${{ inputs.sign }}
+          EXPECTED_COMMIT: ${{ github.sha }}
+          EXPECTED_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          SIGNING_KEY: ${{ inputs.sign && secrets.RELEASE_SIGNING_KEY_PKCS8_BASE64 || '' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ "$PACKAGE_SIGN" == true ]]; then
+            [[ -n "$SIGNING_KEY" ]]
+            PACKAGE_KEY=$(mktemp "$RUNNER_TEMP/workspace-release-key.XXXXXXXX")
+            trap 'rm -f -- "$PACKAGE_KEY"' EXIT
+            printf '%s' "$SIGNING_KEY" | base64 --decode > "$PACKAGE_KEY"
+            export PACKAGE_KEY
+          fi
+          unset SIGNING_KEY
+          bash scripts/build-linux-release.sh package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workspace-linux-x86_64-${{ inputs.sign && 'signed' || 'TEST' }}
+          path: |
+            dist/workspace-*-linux-x86_64*.zip
+            dist/workspace-*-linux-x86_64*.zip.sha256
+            dist/workspace-*-linux-x86_64-TEST.zip.test-public-key.txt
+          if-no-files-found: error
+          retention-days: 7

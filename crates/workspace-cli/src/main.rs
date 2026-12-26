@@ -181,7 +181,7 @@ enum ReleaseCommand {
 
     /// Build a signed, deterministic release zip
     Package {
-        /// Directory containing workspace.exe, linux/ and deploy/
+        /// Directory containing workspace.exe (Windows) or workspace (Linux), linux/ and deploy/
         #[arg(long)]
         files: PathBuf,
 
@@ -713,11 +713,13 @@ fn run_update(config: Config, config_path: &Path, args: UpdateArgs) -> AppResult
             }
         }
 
-        return Ok(if report.status == "error" {
-            ExitCode::from(2)
-        } else {
-            ExitCode::SUCCESS
-        });
+        return Ok(
+            if matches!(report.status.as_str(), "error" | "operator_managed") {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            },
+        );
     }
 
     if args.status {
@@ -737,6 +739,7 @@ fn run_update(config: Config, config_path: &Path, args: UpdateArgs) -> AppResult
                 },
                 report.installed.schema_version
             );
+            println!("Update authority: {}", report.update_authority);
             println!("Active jobs: {}", report.active_jobs);
 
             if let Some(journal) = report.journal.as_ref() {

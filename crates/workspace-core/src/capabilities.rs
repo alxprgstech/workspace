@@ -295,7 +295,11 @@ mod tests {
         let modules = resolve(&["playwright".to_owned()]).unwrap();
         assert_eq!(
             canonical_ids(&modules),
-            vec!["base".to_owned(), "nodejs".to_owned(), "playwright".to_owned()]
+            vec![
+                "base".to_owned(),
+                "nodejs".to_owned(),
+                "playwright".to_owned()
+            ]
         );
     }
 

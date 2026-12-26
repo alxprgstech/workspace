@@ -86,6 +86,43 @@ pub async fn call(
     }
 
     match name {
+        "dependency_cache_stats" => cache(services)?.stats().await.map_err(ToolError::invalid),
+        "dependency_cache_list" => cache(services)?
+            .list(
+                serde_json::from_value(Value::Object(arguments.clone()))
+                    .map_err(|_| ToolError::invalid("invalid cache filter"))?,
+            )
+            .await
+            .map_err(ToolError::invalid),
+        "dependency_cache_check" => {
+            let p = serde_json::from_value(Value::Object(arguments.clone()))
+                .map_err(|_| ToolError::invalid("invalid package request"))?;
+            cache(services)?
+                .contains(&p)
+                .await
+                .map_err(ToolError::invalid)
+        }
+        "dependency_cache_prepare" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Prepare {
+                workspace_id: String,
+                path: String,
+                package: crate::dependency_cache::Package,
+            }
+            let p: Prepare = serde_json::from_value(Value::Object(arguments.clone()))
+                .map_err(|_| ToolError::invalid("invalid prepare request"))?;
+            cache(services)?
+                .prepare(
+                    services,
+                    caller.user_id,
+                    &p.workspace_id,
+                    &p.path,
+                    p.package,
+                )
+                .await
+                .map_err(ToolError::invalid)
+        }
         "server_info" => Ok(super::tools::server_information(
             services.schema_version,
             &services.runtime.status().await,
@@ -97,6 +134,31 @@ pub async fn call(
         "workspace_create" => workspace_create(services, caller, arguments).await,
         "workspace_list" => workspace_list(services, caller),
         "workspace_info" => workspace_info(services, caller, arguments).await,
+        "build_status" | "build_logs" => {
+            let id = string_argument(arguments, "build_id")?;
+            let store = manager(services)?.store();
+            let missing = || ToolError::new("build_not_found", "image build not found");
+            if name == "build_status" {
+                Ok(json!(
+                    store
+                        .build_status(caller.user_id, id, false)
+                        .map_err(workspace_error)?
+                        .ok_or_else(missing)?
+                ))
+            } else {
+                Ok(json!(
+                    store
+                        .build_logs(
+                            caller.user_id,
+                            id,
+                            optional_u64(arguments, "offset")?.unwrap_or(0),
+                            optional_u64(arguments, "limit")?.unwrap_or(32)
+                        )
+                        .map_err(workspace_error)?
+                        .ok_or_else(missing)?
+                ))
+            }
+        }
         "workspace_update" => workspace_update(services, caller, arguments).await,
         "workspace_stop" => workspace_stop(services, caller, arguments).await,
         "workspace_delete" => workspace_delete(services, caller, arguments).await,
@@ -324,10 +386,16 @@ async fn workspace_info(
         .await
         .map_err(workspace_error)?;
 
+    let build = manager
+        .store()
+        .build_status(caller.user_id, id, true)
+        .map_err(workspace_error)?;
     let usage = manager.usage(&workspace).await.ok();
 
     Ok(json!({
         "workspace": workspace,
+        "build_id": build.as_ref().map(|b| &b.build_id),
+        "build": build,
         "usage": usage,
         "ttl_remaining_seconds": workspace.ttl_remaining_seconds(now()),
     }))
@@ -587,6 +655,13 @@ async fn file_import(
     .await
 }
 
+fn cache(services: &GatewayServices) -> Result<&crate::dependency_cache::Cache, ToolError> {
+    services
+        .dependency_cache
+        .as_deref()
+        .ok_or_else(|| ToolError::unavailable("dependency cache unavailable"))
+}
+
 async fn url_import(
     services: &GatewayServices,
     caller: &Caller<'_>,
@@ -783,6 +858,26 @@ mod tests {
         }));
     }
 
+    #[tokio::test]
+    async fn dependency_cache_prepare_requires_import_scope() {
+        let caller = Caller {
+            user_id: "test",
+            scopes: &["workspace:write".to_string()],
+        };
+        assert_eq!(
+            call(
+                &services(),
+                &caller,
+                "dependency_cache_prepare",
+                &Map::new()
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "insufficient_scope"
+        );
+    }
+
     fn services() -> GatewayServices {
         GatewayServices {
             schema_version: 10,
@@ -793,6 +888,7 @@ mod tests {
             workspaces: None,
             files: None,
             downloader: None,
+            dependency_cache: None,
             artifacts: None,
             jobs: None,
         }

@@ -1255,6 +1255,7 @@ fn default_environment(extra: &[(String, String)]) -> Vec<(String, String)> {
         ("CARGO_HOME".to_owned(), "/cache/cargo".to_owned()),
         ("CARGO_TARGET_DIR".to_owned(), "/cache/target".to_owned()),
         ("PIP_CACHE_DIR".to_owned(), "/cache/pip".to_owned()),
+        ("NPM_CONFIG_CACHE".to_owned(), "/cache/npm".to_owned()),
         ("RUSTUP_HOME".to_owned(), "/usr/local/rustup".to_owned()),
         // Pin the toolchain explicitly: the container root filesystem is
         // read-only, so rustup must never try to sync a channel from a
@@ -1305,6 +1306,7 @@ mod tests {
 
         assert!(environment.contains(&("MY_VAR".to_owned(), "1".to_owned())));
 
+        assert!(environment.contains(&("NPM_CONFIG_CACHE".into(), "/cache/npm".into())));
         for (key, value) in &environment {
             if key.starts_with("CARGO") || key == "PIP_CACHE_DIR" {
                 assert!(value.starts_with("/cache/"), "{key}");

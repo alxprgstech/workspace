@@ -201,6 +201,8 @@ export interface QuotaSnapshot {
 }
 
 export interface WorkspaceDetail {
+  build?: { build_id: string; state: string; stage: string; error_code?: string | null; elapsed_seconds: number; started_at_unix: number; updated_at_unix: number } | null
+  build_logs?: { truncated: boolean; events: { offset: number; at_unix: number; step: number | null; message: string }[] } | null
   workspace: Workspace
   usage: QuotaSnapshot | null
   ttl_remaining_seconds: number

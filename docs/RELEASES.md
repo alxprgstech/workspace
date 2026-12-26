@@ -130,12 +130,13 @@ Keep the previous key until the last installation has passed the rotation.
 
 ## 5. GitHub Actions release workflow
 
-`.github/workflows/release.yml` runs only for:
+`.github/workflows/release.yml` runs only for an explicit `workflow_dispatch`,
+with optional `version`, `sign`, `publish`. **A tag push no longer signs or
+publishes automatically.** A requested version and any selected version tag
+must equal the Cargo workspace version. The schema is read from the pinned
+source; unknown migration compatibility is rejected.
 
-- a `v*` tag push;
-- an explicit `workflow_dispatch`, with optional `version`, `sign`, `publish`.
-
-Normal pushes do not start a release build. Jobs:
+Neither normal pushes nor tag pushes start a release build. Jobs:
 
 1. `windows` — npm ci/typecheck/build, `cargo build --release --locked -p
    workspace-cli --features web-ui`, artifact `windows-binary`.
@@ -144,16 +145,25 @@ Normal pushes do not start a release build. Jobs:
 3. `package` — assembles only the allowlisted files, resolves the version,
    signs and verifies the zip, writes the `.sha256` and uploads
    `release-package`.
-4. `publish` — only when signing was requested and publishing is enabled (or a
-   `v*` tag was pushed); creates the GitHub release with `contents: write`.
-   Every other job has `contents: read`.
+4. `publish` — only when both explicit manual inputs `sign=true` and
+   `publish=true` are set; requires the protected `release-publish` environment
+   and targets the checked commit. Creates the GitHub release with
+   `contents: write`. Every other job has `contents: read`.
 
-Signing in CI uses the repository secret
-`RELEASE_SIGNING_KEY_PKCS8_BASE64` (base64 of the PKCS#8 file). Without the
-secret a manual dispatch builds a **TEST** package signed with an ephemeral key.
-The name contains `-TEST`, the verification step uses the ephemeral public key,
-and installations that trust the embedded production key reject it. This is for
-pipeline validation, not deployment.
+Signing in CI uses the secret `RELEASE_SIGNING_KEY_PKCS8_BASE64` (base64 of
+the PKCS#8 file) in a protected `release-signing` environment with owner review
+and restricted refs. Signing explicitly requested without a secret fails.
+With `sign=false`, a manual dispatch always builds a **TEST** package signed
+with an ephemeral key, even if a production secret exists. The name contains
+`-TEST`, an ephemeral public key is attached separately, and verification
+requires rejection by the embedded production key. This is pipeline validation,
+not deployment.
+
+The separate manual `linux-package.yml` builds the native Linux x86_64 server
+with embedded UI, static helper/egress and Linux quota helper/service/config
+files. It only uploads a verified artifact; it has no publishing job and no
+write permissions. See [LINUX_DEPLOYMENT.md](LINUX_DEPLOYMENT.md) for signing,
+migration, CTL hand-off and operator gates.
 
 The repository is public, so release assets can be downloaded without
 credentials. For a future private repository the updater supports a token in the
@@ -193,8 +203,10 @@ repository = "alxprgstech/workspace"
   local test builds only.
 - The Linux container image tag is recorded in `dist/release.json`. Pin a digest
   in `-LinuxImage` for a long-term reproducible rebuild.
-- Rebuilding the same commit with the same toolchain produces byte-identical
-  zips; the signature is deterministic for Ed25519.
+- The signature is deterministic for identical manifest bytes and the same
+  Ed25519 key. A repeatable source/lockfile/commit contract is provided; do not
+  claim byte-identical executable or whole package reproducibility without
+  comparing independently built artifacts.
 
 ## 8. Release checklist
 

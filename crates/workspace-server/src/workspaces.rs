@@ -173,6 +173,27 @@ impl Store {
         storage::open(&self.data_dir).map_err(|error| WorkspaceError::Database(error.to_string()))
     }
 
+    pub fn build_status(
+        &self,
+        owner: &str,
+        key: &str,
+        by_workspace: bool,
+    ) -> Result<Option<crate::builds::Status>, WorkspaceError> {
+        crate::builds::status(&self.connection()?, owner, key, by_workspace)
+    }
+    pub fn build_logs(
+        &self,
+        owner: &str,
+        id: &str,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Option<crate::builds::Page>, WorkspaceError> {
+        crate::builds::page(&mut self.connection()?, owner, id, offset, limit)
+    }
+    pub fn cleanup_builds(&self) -> Result<usize, WorkspaceError> {
+        crate::builds::cleanup(&self.connection()?).map_err(map_sqlite)
+    }
+
     pub fn insert(&self, workspace: &Workspace) -> Result<(), WorkspaceError> {
         let connection = self.connection()?;
 
@@ -189,6 +210,15 @@ impl Store {
         workspace: &mut Workspace,
         owner_limit: u32,
     ) -> Result<(), WorkspaceError> {
+        self.reserve_inner(workspace, owner_limit, false)
+    }
+
+    fn reserve_inner(
+        &self,
+        workspace: &mut Workspace,
+        owner_limit: u32,
+        track_image: bool,
+    ) -> Result<(), WorkspaceError> {
         let mut connection = self.connection()?;
 
         let transaction = connection
@@ -204,6 +234,9 @@ impl Store {
         workspace.project_id = next_project_id_in(&transaction)?;
 
         insert_in(&transaction, workspace)?;
+        if track_image {
+            crate::builds::reserve(&transaction, &workspace.id).map_err(map_sqlite)?;
+        }
 
         transaction.commit().map_err(map_sqlite)
     }
@@ -747,8 +780,11 @@ impl Manager {
         // Write-ahead: the record exists before any external resource. The
         // owner limit, the project identifier and the insert are one
         // transaction, so concurrent creations cannot overshoot either.
-        self.store
-            .reserve(&mut workspace, MAX_WORKSPACES_PER_OWNER)?;
+        self.store.reserve_inner(
+            &mut workspace,
+            MAX_WORKSPACES_PER_OWNER,
+            self.images.is_some(),
+        )?;
 
         self.store
             .audit(owner, "workspace.reserve", Some(&id), "ok", None)?;
@@ -765,12 +801,12 @@ impl Manager {
         }
 
         let image = match self.images.as_ref() {
-            Some(builder) => match builder.ensure(&workspace.capabilities).await {
+            Some(builder) => match builder.ensure_workspace(id, &workspace.capabilities).await {
                 Ok(image) => image.reference,
                 Err(error) => {
-                    self.fail_preparation(&workspace, &error.to_string())?;
+                    self.fail_preparation(&workspace, error.code())?;
 
-                    return Err(WorkspaceError::Capability(error.to_string()));
+                    return Err(WorkspaceError::Capability(error.code().into()));
                 }
             },
             None => self.settings.base_image.clone(),

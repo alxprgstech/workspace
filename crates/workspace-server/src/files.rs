@@ -514,6 +514,19 @@ impl Files {
         destination: &str,
         replace: bool,
     ) -> Result<WriteOutcome, FilesError> {
+        self.import_staged_verified(owner, workspace_id, staging, destination, replace, None)
+            .await
+    }
+
+    pub async fn import_staged_verified(
+        &self,
+        owner: &str,
+        workspace_id: &str,
+        staging: &str,
+        destination: &str,
+        replace: bool,
+        digest: Option<String>,
+    ) -> Result<WriteOutcome, FilesError> {
         self.ensure_owned(owner, workspace_id).await?;
 
         let staging_path = self.staging_path(staging)?;
@@ -531,7 +544,7 @@ impl Files {
                     target_root: root,
                     target_path: destination.to_owned(),
                     replace,
-                    expected_sha256: None,
+                    expected_sha256: digest,
                 },
                 &[],
             )

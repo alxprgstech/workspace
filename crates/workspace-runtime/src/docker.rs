@@ -438,9 +438,28 @@ impl Docker {
         no_cache: bool,
         timeout: Duration,
     ) -> Result<(), RuntimeError> {
+        self.build_image_observed(context, reference, no_cache, timeout, |_| {})
+            .await
+    }
+
+    pub async fn build_image_observed(
+        &self,
+        context: &str,
+        reference: &str,
+        no_cache: bool,
+        timeout: Duration,
+        emit: impl Fn(crate::build_progress::BuildEvent) + Sync,
+    ) -> Result<(), RuntimeError> {
+        use crate::build_progress::{BuildEvent, drain};
         validate_reference(reference)?;
+        emit(BuildEvent::new("queued", "waiting_builder"));
         let _guard = self.build_lock.lock().await;
-        self.verify_builder().await?;
+        emit(BuildEvent::new("building", "verifying_builder"));
+        if let Err(error) = self.verify_builder().await {
+            emit(BuildEvent::new("building", "builder_verification_failed"));
+            return Err(error);
+        }
+        emit(BuildEvent::new("building", "running_build"));
         let mut args = vec![
             "buildx".to_owned(),
             "build".to_owned(),
@@ -460,10 +479,34 @@ impl Docker {
             args.push("--no-cache".to_owned());
         }
         args.push(context.to_owned());
-        self.host
-            .run_with_timeout(&self.docker_path, &self.arguments(args), timeout)
-            .await
-            .map(|_| ())
+        let mut child = self
+            .host
+            .command(&self.docker_path, &self.arguments(args))?
+            .spawn()
+            .map_err(|e| RuntimeError::Transport(e.to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RuntimeError::Protocol("missing build output".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| RuntimeError::Protocol("missing build diagnostics".into()))?;
+        let (_, _, status) = tokio::time::timeout(timeout, async {
+            tokio::try_join!(drain(stdout, &emit), drain(stderr, &emit), child.wait())
+        })
+        .await
+        .map_err(|_| {
+            emit(BuildEvent::new("building", "build_timed_out"));
+            RuntimeError::Timeout(timeout.as_secs())
+        })?
+        .map_err(|e| RuntimeError::Transport(e.to_string()))?;
+        if !status.success() {
+            return Err(RuntimeError::Engine(format!(
+                "bounded image build exited with {status}"
+            )));
+        }
+        Ok(())
     }
 
     /// Remove only the named, temporary acceptance image tag.

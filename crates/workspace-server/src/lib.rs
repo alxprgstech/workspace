@@ -11,7 +11,9 @@ mod web;
 pub mod artifacts;
 mod auth_http;
 pub mod auth_store;
+pub mod builds;
 pub mod crypto;
+pub mod dependency_cache;
 pub mod files;
 mod http_files;
 mod http_jobs;
@@ -72,6 +74,7 @@ pub struct AppState {
     pub(crate) artifacts: Option<Arc<artifacts::Artifacts>>,
     pub(crate) downloader: Arc<import::Downloader>,
     pub(crate) max_import_bytes: u64,
+    pub(crate) dependency_cache: Option<Arc<dependency_cache::Cache>>,
 }
 
 impl AppState {
@@ -85,6 +88,7 @@ impl AppState {
             files: self.files.clone(),
             artifacts: self.artifacts.clone(),
             downloader: Some(Arc::clone(&self.downloader)),
+            dependency_cache: self.dependency_cache.clone(),
         })
     }
 
@@ -208,6 +212,13 @@ impl AppState {
             artifacts,
             downloader: Arc::new(import::Downloader::new(config.network.allowlist.clone())),
             max_import_bytes,
+            dependency_cache: dependency_cache::Cache::open(
+                config.storage.data_dir.join("dependency-cache"),
+                config.dependency_cache.clone(),
+            )
+            .map(Arc::new)
+            .map_err(|e| tracing::warn!(error = e, "shared dependency cache unavailable"))
+            .ok(),
         }
     }
 }
@@ -322,6 +333,23 @@ fn router_with_runtime(
     let protected: Router = Router::new()
         .route("/ready", get(ready))
         .route("/api/v1/server/info", get(server_info))
+        .route(
+            "/api/v1/dependency-cache/check",
+            axum::routing::post(dependency_cache::check),
+        )
+        .route(
+            "/api/v1/dependency-cache/prepare",
+            axum::routing::post(dependency_cache::prepare),
+        )
+        .route("/api/v1/dependency-cache", get(dependency_cache::stats))
+        .route(
+            "/api/v1/dependency-cache/packages",
+            get(dependency_cache::list),
+        )
+        .route(
+            "/api/v1/dependency-cache/cleanup",
+            axum::routing::post(dependency_cache::cleanup),
+        )
         .route("/api/v1/runtime", get(http_workspaces::runtime_status))
         .route("/api/v1/capabilities", get(http_workspaces::capabilities))
         .route(
@@ -578,6 +606,10 @@ fn spawn_runtime_supervisor(
         loop {
             ticker.tick().await;
 
+            if let Err(error) = workspaces.store().cleanup_builds() {
+                tracing::warn!(%error, "Build diagnostics cleanup failed");
+            }
+
             match workspaces.reap(now_unix()).await {
                 Ok((deleted, stopped)) if deleted + stopped > 0 => {
                     tracing::info!(deleted, stopped, "Workspace reaper completed a pass");
@@ -776,7 +808,9 @@ pub async fn serve_with_config(config: Config, config_path: PathBuf) -> io::Resu
             .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
     });
 
-    if let Some(install_dir) = install_dir {
+    if update::internal_updater_supported()
+        && let Some(install_dir) = install_dir
+    {
         let request = install_dir.join("state").join("shutdown.request");
         let notify = Arc::clone(&shutdown_notify);
 
@@ -795,6 +829,8 @@ pub async fn serve_with_config(config: Config, config_path: PathBuf) -> io::Resu
     }
 
     let state = AppState::new(&config, storage, Arc::clone(&runtime));
+
+    builds::recover(&config.storage.data_dir).map_err(io::Error::other)?;
 
     // Nothing from a previous process may keep running: unfinished jobs are
     // marked interrupted and this instance's orphan containers are removed.

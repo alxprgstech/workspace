@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   FolderPlus,
   Pin,
@@ -23,6 +23,7 @@ import {
 } from '../api.ts'
 import { useI18n } from '../i18n/provider.tsx'
 import { WORKSPACE_STATES } from '../i18n/index.ts'
+import { BuildPanel } from '../components/BuildPanel.tsx'
 import {
   Badge,
   Button,
@@ -64,6 +65,7 @@ export function WorkspacesPage({
   const { t, locale, format } = useI18n()
   const describe = useDescribeError()
 
+
   const [catalog, setCatalog] = useState<CapabilityCatalog | null>(null)
   const [name, setName] = useState('')
   const [mode, setMode] = useState<'ephemeral' | 'persistent'>('ephemeral')
@@ -91,28 +93,26 @@ export function WorkspacesPage({
 
   useRefreshEvent(refreshWorkspaces)
 
-  const loadDetail = useCallback(
-    async (id: string) => {
-      setDetailLoading(true)
-
-      try {
-        setDetail(await workspaceDetail(id))
-        setError(null)
-      } catch (reason) {
-        setError(describe(reason))
-      } finally {
-        setDetailLoading(false)
-      }
-    },
-    [describe],
-  )
+  const pendingDetail = useRef<AbortController | null>(null)
+  const loadDetail = useCallback(async (id: string, background = false) => {
+    pendingDetail.current?.abort()
+    const controller = new AbortController()
+    pendingDetail.current = controller
+    if (!background) setDetailLoading(true)
+    try {
+      const result = await workspaceDetail(id, controller.signal)
+      if (!controller.signal.aborted) { setDetail(result); setError(null) }
+    } catch (reason) {
+      if (!controller.signal.aborted) setError(describe(reason))
+    } finally {
+      if (!controller.signal.aborted) setDetailLoading(false)
+    }
+  }, [describe])
 
   useEffect(() => {
-    if (routeWorkspaceId) {
-      void loadDetail(routeWorkspaceId)
-    } else {
-      setDetail(null)
-    }
+    setDetail(null)
+    if (routeWorkspaceId) void loadDetail(routeWorkspaceId)
+    return () => pendingDetail.current?.abort()
   }, [routeWorkspaceId, loadDetail])
 
   const preparing = workspaces.some(workspace => workspace.state === 'preparing')
@@ -122,20 +122,23 @@ export function WorkspacesPage({
       return
     }
 
-    const timer = window.setInterval(refreshWorkspaces, 3000)
+    const timer = window.setInterval(() => { if (!document.hidden) refreshWorkspaces() }, 5000)
 
     return () => window.clearInterval(timer)
   }, [active, preparing, refreshWorkspaces])
 
+  const selectedPreparing = detail?.workspace.state === 'preparing' && detail.workspace.id === routeWorkspaceId
   useEffect(() => {
-    if (!active || detail?.workspace.state !== 'preparing') {
-      return
+    if (!active || !selectedPreparing || !routeWorkspaceId) return
+    let stopped = false
+    let timer: number
+    const poll = async () => {
+      if (!document.hidden) await loadDetail(routeWorkspaceId, true)
+      if (!stopped) timer = window.setTimeout(poll, 5000)
     }
-
-    const timer = window.setInterval(() => void loadDetail(detail.workspace.id), 3000)
-
-    return () => window.clearInterval(timer)
-  }, [active, detail, loadDetail])
+    timer = window.setTimeout(poll, 5000)
+    return () => { stopped = true; window.clearTimeout(timer) }
+  }, [active, selectedPreparing, routeWorkspaceId, loadDetail])
 
   const capabilities = useMemo(
     () => catalog?.modules.filter(module => module.status === 'available') ?? [],
@@ -447,6 +450,7 @@ export function WorkspacesPage({
               {detail.workspace.pinned && <Badge tone="info">{t('common.pin')}</Badge>}
             </div>
 
+            {detail.build && <BuildPanel build={detail.build} logs={detail.build_logs} locale={locale} />}
             {detail.workspace.error && (
               <div className="ui-alert ui-alert-danger" role="alert">
                 <div className="ui-alert-body">

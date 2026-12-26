@@ -1,6 +1,6 @@
 # Build and optionally publish an ALXPRGS Workspace release.
 #
-# Heavy builds run only for a version tag (v*) or an explicit manual dispatch.
+# Builds and signing run only for an explicit manual dispatch.
 # A normal push never starts this workflow.
 #
 # Signing:
@@ -33,9 +33,6 @@ on:
         required: false
         default: false
         type: boolean
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: read
@@ -50,6 +47,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -93,6 +92,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -131,9 +132,14 @@ jobs:
   package:
     name: Signed release package
     needs: [windows, linux]
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    environment: ${{ inputs.sign && 'release-signing' || 'release-test' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -160,30 +166,33 @@ jobs:
       - name: Resolve version
         id: version
         shell: pwsh
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace("${{ inputs.version }}")) {
-            $version = "${{ inputs.version }}"
-          }
-          elseif ("${{ github.ref_type }}" -eq "tag") {
-            $version = "${{ github.ref_name }}".TrimStart("v")
-          }
-          else {
-            $cargo = Get-Content -Raw Cargo.toml
-            $version = [regex]::Match($cargo, '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"').Groups[1].Value
-          }
-
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "invalid version '$version'" }
+          $cargo = Get-Content -Raw Cargo.toml
+          $version = [regex]::Match($cargo, '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid Cargo version" }
+          if ($env:REQUESTED_VERSION -and $env:REQUESTED_VERSION -cne $version) { throw "Requested version differs from Cargo version" }
+          if ($env:REF_TYPE -eq "tag" -and $env:REF_NAME -cne "v$version") { throw "Tag differs from Cargo version" }
+          $storage = Get-Content -Raw crates/workspace-server/src/storage.rs
+          $schema = [regex]::Match($storage,'(?m)^pub const SCHEMA_VERSION: u32 = ([0-9]+);$').Groups[1].Value
+          if ($schema -notin @("11","12")) { throw "Review migration compatibility before packaging a new schema" }
           "value=$version" >> $env:GITHUB_OUTPUT
+          "schema=$schema" >> $env:GITHUB_OUTPUT
+          "min_schema=9" >> $env:GITHUB_OUTPUT
 
       - name: Prepare signing key
         id: signing
         shell: pwsh
         env:
-          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY_PKCS8_BASE64 }}
+          WANT_SIGN: ${{ inputs.sign }}
+          SIGNING_KEY: ${{ inputs.sign && secrets.RELEASE_SIGNING_KEY_PKCS8_BASE64 || '' }}
         run: |
-          $wantSign = "${{ inputs.sign }}" -eq "true" -or "${{ github.ref_type }}" -eq "tag"
+          $wantSign = $env:WANT_SIGN -eq "true"
 
-          if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
+          if ($wantSign -and -not [string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
             $bytes = [Convert]::FromBase64String($env:SIGNING_KEY)
             [System.IO.File]::WriteAllBytes("$PWD\release-key.pk8", $bytes)
             "signed=true" >> $env:GITHUB_OUTPUT
@@ -194,20 +203,28 @@ jobs:
           }
           else {
             & dist/staging/workspace.exe release keygen --out "$PWD\test-key" --force | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "TEST key generation failed" }
             "signed=false" >> $env:GITHUB_OUTPUT
             "key=$PWD\test-key\release-signing-key.pk8" >> $env:GITHUB_OUTPUT
           }
 
       - name: Build and sign the package
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.value }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          RELEASE_KEY: ${{ steps.signing.outputs.key }}
+          RELEASE_SCHEMA: ${{ steps.version.outputs.schema }}
+          RELEASE_MIN_SCHEMA: ${{ steps.version.outputs.min_schema }}
         run: |
-          $version = "${{ steps.version.outputs.value }}"
+          $version = $env:RELEASE_VERSION
           $sha = (git rev-parse HEAD).Trim()
-          if ("${{ steps.signing.outputs.signed }}" -ne "true") {
-            $sha = "$sha-test"
+          if ($env:SIGNED -ne "true") {
+            $channel = "test"
             $name = "workspace-$version-windows-x64-TEST.zip"
           }
           else {
+            $channel = "stable"
             $name = "workspace-$version-windows-x64.zip"
           }
 
@@ -216,18 +233,23 @@ jobs:
             --output "dist/$name" `
             --release-version $version `
             --git-sha $sha `
-            --schema-version 11 --min-schema 9 --max-schema 11 `
-            --channel stable `
-            --key "${{ steps.signing.outputs.key }}" `
+            --schema-version $env:RELEASE_SCHEMA --min-schema $env:RELEASE_MIN_SCHEMA --max-schema $env:RELEASE_SCHEMA `
+            --channel $channel `
+            --key $env:RELEASE_KEY `
             --changelog docs/RELEASE_NOTES.md
 
           if ($LASTEXITCODE -ne 0) { throw "packaging failed" }
 
-          if ("${{ steps.signing.outputs.signed }}" -eq "true") {
+          if ($env:SIGNED -eq "true") {
             & dist/staging/workspace.exe release verify --package "dist/$name"
           }
           else {
             & dist/staging/workspace.exe release verify --package "dist/$name" --public-key test-key/release-public-key.txt
+            if ($LASTEXITCODE -ne 0) { throw "TEST verification failed" }
+            & dist/staging/workspace.exe release verify --package "dist/$name"
+            if ($LASTEXITCODE -eq 0) { throw "TEST package trusted by production key" }
+            $global:LASTEXITCODE = 0
+            Copy-Item test-key/release-public-key.txt "dist/$name.test-public-key.txt"
             Write-Warning "TEST package signed with an ephemeral key; installations reject it."
           }
 
@@ -245,25 +267,27 @@ jobs:
           path: |
             dist/*.zip
             dist/*.sha256
+            dist/*-TEST.zip.test-public-key.txt
           if-no-files-found: error
           retention-days: 30
 
       - name: Remove the private key from the runner
         if: always()
         shell: pwsh
-        run: Remove-Item -Force -ErrorAction SilentlyContinue release-key.pk8
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue release-key.pk8,test-key
 
   publish:
     name: Publish GitHub release
     needs: [package]
-    if: |
-      (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.sign) ||
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    environment: release-publish
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && inputs.sign
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -273,15 +297,17 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.package.outputs.version }}
         run: |
           set -euo pipefail
-          tag="${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', inputs.version) }}"
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$RELEASE_VERSION"
           shopt -s nullglob
           files=(dist/*.zip dist/*.sha256)
           if [ ${#files[@]} -eq 0 ]; then
             echo "no package artifacts" >&2
             exit 1
           fi
-          gh release create "$tag" "${files[@]}" \
+          gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" \
             --title "ALXPRGS Workspace ${tag#v}" \
             --notes-file docs/RELEASE_NOTES.md

@@ -65,6 +65,8 @@ write-инструментов требуется повторное согла�
 | `workspace_create` | создание пространства (подготовка образа — асинхронно) | `workspace:write` | нет |
 | `workspace_list` | список пространств владельца | `workspace:read` | да |
 | `workspace_info` | состояние, лимиты, квота, TTL | `workspace:read` | да |
+| `build_status` | этап, время и причина ошибки по `build_id` из `workspace_info` | `workspace:read` | да |
+| `build_logs` | события BuildKit по `build_id`, смещение `offset` и `limit` (1–100); `next_offset`, `truncated` | `workspace:read` | да |
 | `workspace_update` | имя, TTL, закрепление, режим | `workspace:write` | нет |
 | `workspace_stop` | остановка контейнера, файлы сохраняются | `workspace:write` | нет |
 | `workspace_delete` | удаление пространства и файлов | `workspace:delete` | нет |
@@ -170,11 +172,19 @@ node_modules с Windows. MCP не предоставляет переключе�
 настройки и проверки npm-клиента. Не передавайте токены в argv или файлах.
 
 На ALX-3: 1 CPU, до 2048 MiB RAM, 1 job; запускать Chromium с одним worker
-(`npx playwright test --workers=1`). Внутренний sandbox Chromium по
-умолчанию отключён Playwright при запуске от container root; допустимы
-только доверенные локальные тесты, не произвольные сайты. Внешнюю
+(`npx playwright test --workers=1`). Внутри текущего контейнера UID 0; синтетический smoke на собственном loopback
+выставляет `chromiumSandbox: false` явно. Это не разрешение на просмотр
+недоверенных внешних страниц. Для такого сценария нужен отдельный ненулевой
+UID и подтверждённый внутренний sandbox; на текущем стенде это не проверено. Внешнюю
 rootless-изоляцию, seccomp, no-new-privileges, read-only root и лимиты не
 ослаблять. Если Chromium не запускается в текущих ограничениях, это
 блокер приёмки, а не повод добавлять privileged или host network.
 Скриншоты сохранять в рабочем каталоге и публиковать через artifact_publish.
 Проверить реальную сборку, запуск браузера и npm offline до принятия модуля.
+
+Контроль исходников браузера: Playwright 1.64.1, Chromium 156.0.8078.4 /
+revision 1248, FFmpeg revision 1013. SHA-256 шести официальных архивов
+(amd64/arm64) записаны в images/manifests.toml после полного чтения официальных
+HTTPS-источников: Google Chrome for Testing и Microsoft Playwright download.
+Контрольная сумма проверяется до unzip, непроверенный скачиватель не запускается.
+Это закрепление фактических байтов, не утверждение о подписи от поставщика.

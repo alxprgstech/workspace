@@ -186,6 +186,8 @@ pub struct RollbackCandidate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusReport {
+    pub update_supported: bool,
+    pub update_authority: String,
     pub installed: InstalledInfo,
     pub journal: Option<Journal>,
     pub last_check: Option<CheckReport>,
@@ -266,12 +268,37 @@ pub fn current_installation(layout: &Layout) -> Result<InstalledInfo, UpdateErro
     Ok(info)
 }
 
+/// The built-in updater installs Windows and WSL-specific components.
+pub const fn internal_updater_supported() -> bool {
+    cfg!(windows)
+}
+
+fn require_internal_updater() -> Result<(), UpdateError> {
+    if internal_updater_supported() {
+        Ok(())
+    } else {
+        Err(UpdateError::Incompatible(
+            "built-in updater is Windows-only; Linux updates require operator-managed verified maintenance".into()
+        ))
+    }
+}
+
 pub async fn check(
     config: &Config,
     config_path: &Path,
     options: &UpdateOptions,
 ) -> Result<CheckReport, UpdateError> {
     let layout = Layout::resolve(config_path, config, options.install_dir.as_deref())?;
+    if !internal_updater_supported() {
+        return Ok(CheckReport {
+            checked_at_unix: journal::unix_now(),
+            installed: InstalledInfo::read(&layout)?,
+            available: None,
+            update_available: false,
+            status: "operator_managed".into(),
+            message: Some("Native Linux uses operator-managed verified maintenance; built-in updater is disabled.".into()),
+        });
+    }
     let installed = current_installation(&layout)?;
     let trust = trust_anchor(config)?;
 
@@ -435,7 +462,12 @@ pub fn status_with_install_dir(
     install_dir: Option<&Path>,
 ) -> Result<StatusReport, UpdateError> {
     let layout = Layout::resolve(config_path, config, install_dir)?;
-    let installed = current_installation(&layout)?;
+    let supported = internal_updater_supported();
+    let installed = if supported {
+        current_installation(&layout)?
+    } else {
+        InstalledInfo::read(&layout)?
+    };
     let paths = journal_paths(&layout);
 
     let journal = load_journal(&paths);
@@ -447,13 +479,28 @@ pub fn status_with_install_dir(
             .is_some_and(|journal| journal.status.is_active() && !journal.is_stale());
 
     Ok(StatusReport {
+        update_supported: supported,
+        update_authority: if supported {
+            "windows_builtin"
+        } else {
+            "operator_managed"
+        }
+        .into(),
         installed,
         journal,
-        last_check: normalized_check(&layout, last_check(&layout)),
+        last_check: if supported {
+            normalized_check(&layout, last_check(&layout))
+        } else {
+            None
+        },
         active_jobs,
         server_pid: platform::server_pid(&layout),
-        rollback: rollback_candidate(&layout).ok().flatten(),
-        busy,
+        rollback: if supported {
+            rollback_candidate(&layout).ok().flatten()
+        } else {
+            None
+        },
+        busy: supported && busy,
     })
 }
 
@@ -629,6 +676,7 @@ pub async fn start_update(
     options: &UpdateOptions,
     actor: &str,
 ) -> Result<StartReport, UpdateError> {
+    require_internal_updater()?;
     let layout = Layout::resolve(config_path, config, options.install_dir.as_deref())?;
 
     if !layout.install_dir.is_dir() {
@@ -1017,6 +1065,7 @@ pub async fn apply_child(
     journal_path: &Path,
     wait_for_launcher: bool,
 ) -> Result<StartReport, UpdateError> {
+    require_internal_updater()?;
     let layout = Layout::resolve(config_path, config, Some(install_dir))?;
     let paths = journal_paths(&layout);
 
@@ -1158,6 +1207,7 @@ pub async fn start_rollback(
     options: &RollbackOptions,
     actor: &str,
 ) -> Result<StartReport, UpdateError> {
+    require_internal_updater()?;
     let layout = Layout::resolve(config_path, config, options.install_dir.as_deref())?;
     let installed = current_installation(&layout)?;
 
@@ -1319,5 +1369,57 @@ mod tests {
         assert_eq!(UpdateError::NoUpdate.code(), "no_update");
         assert_eq!(UpdateError::Busy.code(), "update_in_progress");
         assert_eq!(UpdateError::Incompatible("x".into()).code(), "incompatible");
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod linux_authority_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn native_linux_updater_refuses_mutation_before_any_path_or_package_access() {
+        let config: Config =
+            toml::from_str(include_str!("../../../../config.example.toml")).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let absent = temp.path().join("not-a-config.toml");
+        let opts = UpdateOptions {
+            bootstrap: true,
+            package: Some(temp.path().join("not-a-package")),
+            ..Default::default()
+        };
+        assert!(matches!(
+            start_update(&config, &absent, &opts, "test").await,
+            Err(UpdateError::Incompatible(_))
+        ));
+        assert!(matches!(
+            apply_child(&config, &absent, temp.path(), &absent, false).await,
+            Err(UpdateError::Incompatible(_))
+        ));
+        assert!(matches!(
+            start_rollback(&config, &absent, &RollbackOptions::default(), "test").await,
+            Err(UpdateError::Incompatible(_))
+        ));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn native_linux_read_only_check_uses_operator_authority_without_creating_state() {
+        let mut config: Config =
+            toml::from_str(include_str!("../../../../config.example.toml")).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("workspace.toml");
+        fs::write(&config_path, "# fixture").unwrap();
+        config.storage.data_dir = temp.path().join("data");
+        config.update.install_dir = Some(temp.path().to_path_buf());
+        let report = check(&config, &config_path, &UpdateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(report.status, "operator_managed");
+        assert!(!report.update_available);
+        let status = status(&config, &config_path).unwrap();
+        assert_eq!(status.update_authority, "operator_managed");
+        assert!(!status.update_supported);
+        assert!(status.last_check.is_none());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 }

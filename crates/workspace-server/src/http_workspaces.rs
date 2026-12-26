@@ -137,10 +137,30 @@ pub async fn info(
         Err(error) => return problem(error),
     };
 
+    let store = state.workspaces.store();
+    let build = match store.build_status(&session.user.id, &id, true) {
+        Ok(v) => v,
+        Err(e) => return problem(e),
+    };
+    let logs = match &build {
+        Some(b) => match store.build_logs(
+            &session.user.id,
+            &b.build_id,
+            b.total_events.saturating_sub(12).max(0) as u64,
+            12,
+        ) {
+            Ok(v) => v,
+            Err(e) => return problem(e),
+        },
+        None => None,
+    };
     let usage = state.workspaces.usage(&workspace).await.ok();
 
     Json(json!({
         "workspace": workspace,
+        "build_id": build.as_ref().map(|b| &b.build_id),
+        "build": build,
+        "build_logs": logs,
         "usage": usage,
         "ttl_remaining_seconds": workspace.ttl_remaining_seconds(now()),
     }))
