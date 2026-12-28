@@ -18,6 +18,7 @@ use workspace_core::config::McpConfig;
 
 /// Services the MCP gateway exposes to tools.
 pub struct GatewayServices {
+    pub(crate) admission: crate::native_operator::Gate,
     pub schema_version: u32,
     pub runtime: Arc<workspace_runtime::status::RuntimeMonitor>,
     pub workspaces: Option<Arc<crate::workspaces::Manager>>,
@@ -37,6 +38,7 @@ impl GatewayServices {
     ) -> Self {
         Self {
             schema_version,
+            admission: crate::native_operator::Gate::default(),
             runtime,
             workspaces: None,
             jobs: None,

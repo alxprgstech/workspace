@@ -23,6 +23,7 @@ pub mod import;
 pub mod jobs;
 mod mcp;
 pub mod mcp_auth;
+pub mod native_operator;
 pub mod oauth_store;
 pub mod runtime_bridge;
 pub mod secrets;
@@ -66,6 +67,7 @@ struct ReadinessResponse {
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) storage: storage::StorageInfo,
+    pub(crate) admission: native_operator::Gate,
     pub(crate) resources: Value,
     pub(crate) runtime: Arc<RuntimeMonitor>,
     pub(crate) workspaces: Arc<workspaces::Manager>,
@@ -82,6 +84,7 @@ impl AppState {
     fn mcp_services(&self) -> Arc<mcp::GatewayServices> {
         Arc::new(mcp::GatewayServices {
             schema_version: self.storage.schema_version,
+            admission: self.admission.clone(),
             runtime: Arc::clone(&self.runtime),
             workspaces: Some(Arc::clone(&self.workspaces)),
             jobs: Some(Arc::clone(&self.jobs)),
@@ -93,6 +96,7 @@ impl AppState {
     }
 
     fn new(config: &Config, storage: storage::StorageInfo, runtime: Arc<RuntimeMonitor>) -> Self {
+        let admission = native_operator::Gate::for_storage(&config.storage.data_dir);
         let resources = json!({
             "cpu_millis": config.resources.cpu_millis,
             "memory_mib": config.resources.memory_mib,
@@ -181,7 +185,8 @@ impl AppState {
                 max_timeout_seconds: config.resources.max_job_seconds,
             },
             storage.instance_id.clone(),
-        );
+        )
+        .with_admission(admission.clone());
 
         let max_import_bytes = config.storage.max_import_mib * 1024 * 1024;
 
@@ -204,6 +209,7 @@ impl AppState {
 
         Self {
             storage,
+            admission,
             resources,
             runtime,
             workspaces: manager,
@@ -321,6 +327,7 @@ fn router_with_runtime(
     auth: Option<Arc<auth_http::AuthState>>,
     update: Option<Arc<update::http::UpdateHttpState>>,
 ) -> Router {
+    let admission = state.admission.clone();
     let mcp_services = state.mcp_services();
     let upload_limit = state.max_import_bytes as usize;
 
@@ -470,7 +477,12 @@ fn router_with_runtime(
     #[cfg(not(feature = "web-ui"))]
     let router = router.route("/", get(headless_index));
 
-    router.layer(axum::middleware::from_fn(auth_http::security_headers))
+    router
+        .layer(axum::middleware::from_fn_with_state(
+            admission,
+            native_operator::admit,
+        ))
+        .layer(axum::middleware::from_fn(auth_http::security_headers))
 }
 
 /// Small, dependency-free landing page for headless builds.
@@ -528,8 +540,10 @@ fn spawn_runtime_supervisor(
     runtime: Arc<RuntimeMonitor>,
     workspaces: Arc<workspaces::Manager>,
     artifacts: Option<Arc<artifacts::Artifacts>>,
+    admission: native_operator::Gate,
 ) {
     let manager = Arc::clone(&workspaces);
+    let runtime_admission = admission.clone();
 
     tokio::spawn(async move {
         if !runtime.configured() {
@@ -543,6 +557,9 @@ fn spawn_runtime_supervisor(
 
         // Wake the dedicated environment before the first probe; a stopped
         // WSL2 distribution is a normal state, not an outage.
+        let Ok(startup) = runtime_admission.startup_permit() else {
+            return;
+        };
         runtime.warm_up().await;
 
         // Repair internal networks and the egress proxy for existing
@@ -551,9 +568,19 @@ fn spawn_runtime_supervisor(
             tracing::warn!(%workspace, %error, "Cannot restore workspace networking");
         }
 
+        drop(startup);
         let mut first = true;
 
         loop {
+            let permit = if first {
+                runtime_admission.startup_permit()
+            } else {
+                runtime_admission.enter()
+            };
+            let Ok(permit) = permit else {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                continue;
+            };
             let status = runtime.refresh().await;
 
             if status.infrastructure_ready {
@@ -585,6 +612,7 @@ fn spawn_runtime_supervisor(
             }
 
             first = false;
+            drop(permit);
 
             // Retry quickly while the runtime is unavailable, so a cold start
             // or a restarted engine is picked up without waiting a full cycle.
@@ -605,6 +633,9 @@ fn spawn_runtime_supervisor(
 
         loop {
             ticker.tick().await;
+            let Ok(_permit) = admission.enter() else {
+                continue;
+            };
 
             if let Err(error) = workspaces.store().cleanup_builds() {
                 tracing::warn!(%error, "Build diagnostics cleanup failed");
@@ -714,6 +745,8 @@ pub async fn serve_with_config(config: Config, config_path: PathBuf) -> io::Resu
         ));
     }
 
+    let startup_guard =
+        native_operator::Gate::for_storage(&config.storage.data_dir).startup_permit()?;
     let auth = config
         .sso
         .as_ref()
@@ -844,7 +877,9 @@ pub async fn serve_with_config(config: Config, config_path: PathBuf) -> io::Resu
         let manager = Arc::clone(&state.workspaces);
         let instance = state.storage.instance_id.clone();
 
+        let permit = state.admission.startup_permit()?;
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(error) = runtime_reconcile(&docker, &manager, &instance).await {
                 tracing::warn!(%error, "Runtime reconciliation failed");
             }
@@ -855,7 +890,10 @@ pub async fn serve_with_config(config: Config, config_path: PathBuf) -> io::Resu
         Arc::clone(&runtime),
         Arc::clone(&state.workspaces),
         state.artifacts.as_ref().map(Arc::clone),
+        state.admission.clone(),
     );
+    native_operator::bind_operator(state.clone(), auth.is_some()).await?;
+    drop(startup_guard);
 
     tracing::info!(
         backend = runtime

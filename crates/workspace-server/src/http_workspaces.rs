@@ -106,7 +106,9 @@ pub async fn create(
             let manager = Arc::clone(&state.workspaces);
             let id = workspace.id.clone();
 
+            let permit = crate::native_operator::retained_permit();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Err(error) = manager.prepare(&id).await {
                     tracing::warn!(%error, workspace = id, "Workspace preparation failed");
                 }

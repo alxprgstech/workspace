@@ -85,6 +85,12 @@ enum Command {
         command: RuntimeCommand,
     },
 
+    /// Migrate an offline staging control directory, never the configured live directory
+    MigrateStaging {
+        #[arg(long)]
+        directory: PathBuf,
+    },
+
     /// Start the Workspace HTTP server
     Serve,
 }
@@ -352,6 +358,50 @@ fn run(cli: Cli) -> AppResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
+        Command::MigrateStaging { directory } => {
+            let stage = std::fs::canonicalize(&directory)?;
+            let live = std::fs::canonicalize(&config.storage.data_dir)?;
+            let state = stage.join("state");
+            let database = state.join("workspace.db");
+            let state_info = std::fs::symlink_metadata(&state)?;
+            let database_info = std::fs::symlink_metadata(&database)?;
+            if stage != directory
+                || workspace_server::native_operator::is_native_control(&stage)
+                || stage == live
+                || stage.starts_with(&live)
+                || live.starts_with(&stage)
+                || !state_info.is_dir()
+                || !database_info.is_file()
+                || std::fs::canonicalize(&database)? != database
+            {
+                return Err(
+                    std::io::Error::other("explicit offline staging database required").into(),
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if database_info.nlink() != 1
+                    || std::fs::metadata(live.join("state/workspace.db")).is_ok_and(|m| {
+                        m.dev() == database_info.dev() && m.ino() == database_info.ino()
+                    })
+                {
+                    return Err(
+                        std::io::Error::other("staged database aliases another file").into(),
+                    );
+                }
+            }
+            let before = workspace_server::storage::inspect(&stage)?
+                .ok_or(std::io::Error::other("missing staged database"))?;
+            let after = workspace_server::storage::initialize(&stage)?;
+            if before.instance_id != after.instance_id {
+                return Err(
+                    std::io::Error::other("staged database changed instance identity").into(),
+                );
+            }
+            println!("{}", serde_json::to_string(&after)?);
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Serve => {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -367,6 +417,8 @@ fn run(cli: Cli) -> AppResult<ExitCode> {
         }
 
         Command::Users { command } => {
+            let _admission =
+                workspace_server::native_operator::admit_cli(&config.storage.data_dir)?;
             let sso = config.sso.as_ref().ok_or(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "SSO is not configured",
@@ -416,6 +468,8 @@ fn run(cli: Cli) -> AppResult<ExitCode> {
         }
 
         Command::McpClients { command } => {
+            let _admission =
+                workspace_server::native_operator::admit_cli(&config.storage.data_dir)?;
             let sso = config.sso.as_ref().ok_or(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "SSO is not configured",
@@ -506,9 +560,15 @@ fn run(cli: Cli) -> AppResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Command::Doctor { quick } => diagnose(&config, quick),
+        Command::Doctor { quick } => {
+            let _admission =
+                workspace_server::native_operator::admit_cli(&config.storage.data_dir)?;
+            diagnose(&config, quick)
+        }
 
         Command::Runtime { command } => {
+            let _admission =
+                workspace_server::native_operator::admit_cli(&config.storage.data_dir)?;
             let instance = instance_id(&config)?;
             let monitor =
                 workspace_runtime::status::RuntimeMonitor::new(config.runtime.as_ref(), &instance);

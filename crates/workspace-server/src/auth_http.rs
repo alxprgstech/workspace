@@ -395,7 +395,13 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, AuthStoreError> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(operation).await {
+    let permit = crate::native_operator::retained_permit();
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
+    .await
+    {
         Ok(Ok(result)) => Ok(result),
         _ => {
             tracing::error!("Authentication storage failed");

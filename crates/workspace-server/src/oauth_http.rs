@@ -24,9 +24,13 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, OAuthError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(operation)
-        .await
-        .map_err(|_| OAuthError::InvalidRequest)?
+    let permit = crate::native_operator::retained_permit();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
+    .await
+    .map_err(|_| OAuthError::InvalidRequest)?
 }
 
 fn error_response(error: OAuthError) -> Response {

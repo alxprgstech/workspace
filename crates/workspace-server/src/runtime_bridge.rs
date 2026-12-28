@@ -363,9 +363,16 @@ impl WorkspaceRuntime for DockerWorkspaceRuntime {
             Err(error) => return Err(map_runtime(error)),
         }
 
-        quota::clear(host, workspace.project_id)
-            .await
-            .map_err(map_runtime)?;
+        if !crate::native_operator::project_retained(
+            std::path::Path::new(&self.settings.data_root),
+            workspace.project_id,
+        )
+        .map_err(|error| WorkspaceError::Storage(error.to_string()))?
+        {
+            quota::clear(host, workspace.project_id)
+                .await
+                .map_err(map_runtime)?;
+        }
 
         Ok(())
     }

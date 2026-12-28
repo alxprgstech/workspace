@@ -505,7 +505,12 @@ pub fn local_router(
                 return reject();
             }
 
-            let identity = tokio::task::spawn_blocking(move || store.verify_access(&token)).await;
+            let permit = crate::native_operator::retained_permit();
+            let identity = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                store.verify_access(&token)
+            })
+            .await;
 
             match identity {
                 Ok(Ok(Some(identity))) => {

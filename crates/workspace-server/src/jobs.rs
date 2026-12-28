@@ -659,6 +659,7 @@ pub struct ExecSettings {
 
 /// Job service.
 pub struct Executor {
+    admission: crate::native_operator::Gate,
     store: JobStore,
     manager: Arc<Manager>,
     runtime: Arc<dyn JobRuntime>,
@@ -681,6 +682,7 @@ impl Executor {
         let permits = Arc::new(Semaphore::new(settings.max_concurrent_jobs.max(1) as usize));
 
         Self {
+            admission: crate::native_operator::Gate::default(),
             store,
             manager,
             runtime,
@@ -692,6 +694,11 @@ impl Executor {
         }
     }
 
+    pub(crate) fn with_admission(mut self, admission: crate::native_operator::Gate) -> Self {
+        self.admission = admission;
+        self
+    }
+
     /// Start a job and return its record immediately.
     pub async fn submit(
         &self,
@@ -699,6 +706,10 @@ impl Executor {
         workspace_id: &str,
         request: ExecRequest,
     ) -> Result<Job, JobError> {
+        let permit = self
+            .admission
+            .enter()
+            .map_err(|_| JobError::RuntimeUnavailable("maintenance".into()))?;
         job::validate_argv(&request.argv).map_err(JobError::Invalid)?;
         job::validate_cwd(&request.cwd).map_err(JobError::Invalid)?;
         job::validate_env(&request.env).map_err(JobError::Invalid)?;
@@ -779,6 +790,7 @@ impl Executor {
         let owner = owner.to_owned();
 
         tokio::spawn(async move {
+            let _permit = permit;
             executor
                 .run(&owner, workspace, job_id, request, timeout, cancel)
                 .await;

@@ -1,10 +1,13 @@
 # Linux x86_64 на ALX-3: подготовка и контролируемая приёмка (#20)
 
-Этот контракт не является разрешением на deployment. Здесь нет автоматической установки или обновления. CTL [#30](https://github.com/alxprgstech/ctl/issues/30) открыт; проверенный релиз dist/workspacectl и pin SHA-256/commit не получены. Не копируйте CTL core и не создавайте фиктивный workspacectl. Встроенный updater на Linux не является оператором: используйте только согласованный ручной процесс до отдельной приёмки CTL.
+Этот контракт не является разрешением на deployment. Координированный CTL #30
+использует собственный `workspacectl` и отдельную native-доставку Linux; встроенный
+Windows updater на Linux не используется. Приёмка на настоящем dedicated
+Rootless Docker, systemd user, ext4 project quotas и SSO ещё обязательна.
 
 ## Артефакт и доверие
 
-Workflow linux-package запускается только вручную, contents: read, не публикует release. Изменение контракта Windows release: создание тега больше НЕ подписывает и НЕ публикует автоматически. Для существующего release.yml требуются отдельный manual dispatch с sign=true, publish=true и защищённые release-signing/release-publish environments; TEST при sign=false никогда не использует production key. Это намеренный fail-closed переход, а не silent изменение. TEST использует ephemeral Ed25519 key и маркировку TEST; его public key приложен для CI-проверки. Production key хранить только в защищённом GitHub Environment release-signing с обязательным одобрением владельца и ограниченными refs; signing manual sign=true. Не кладите ключ в репозиторий, artifacts, output или логи. Перед установкой проверяются checksum и Ed25519 по отдельно доверенному public key, привязанному к настоящему release. Не доверяйте public key, вложенному в архив, и не запускайте бинарник из ещё не проверенного архива для собственной верификации. Используйте уже доверенный Workspace release verifier (или независимый проверенный verifier) с заранее закреплённым deploy/release-public-key.txt. Проверить manifest: product, format, Linux x86_64 platform, rootless_docker, stable channel, version, git_sha, schema из исходников текущего проверенного commit (11 или 12, migration compatibility 9–current; неизвестная будущая схема блокирует сборку), file hashes и ожидаемые role/path. Не устанавливать TEST, даже если его собственная подпись корректна.
+Workflow linux-package сохраняет ручную TEST/подписанную сборку; отдельный `verified-ci` запускается только на push точного main, contents: read, защищённое окружение release-signing. Он выпускает только артефакт Actions `workspace-verified-ci-SHA-x86_64-RUN-ATTEMPT`, а не GitHub Release. Наружный Ed25519 manifest привязан к target/repository/ref/workflow/source SHA/run/attempt/architecture/version и SHA-256/размеру внутреннего stable ZIP. Для CTL обе подписи проверяются независимо по заранее enrolled ключам; TEST не допускается. Контракт требует защищённые refs, owner review и отдельно предоставленный ключ; настоящий CI artefact ещё не создан. Изменение контракта Windows release: создание тега больше НЕ подписывает и НЕ публикует автоматически. Для существующего release.yml требуются отдельный manual dispatch с sign=true, publish=true и защищённые release-signing/release-publish environments; TEST при sign=false никогда не использует production key. Это намеренный fail-closed переход, а не silent изменение. TEST использует ephemeral Ed25519 key и маркировку TEST; его public key приложен для CI-проверки. Production key хранить только в защищённом GitHub Environment release-signing с обязательным одобрением владельца и ограниченными refs; signing manual sign=true. Не кладите ключ в репозиторий, artifacts, output или логи. Перед установкой проверяются checksum и Ed25519 по отдельно доверенному public key, привязанному к настоящему release. Не доверяйте public key, вложенному в архив, и не запускайте бинарник из ещё не проверенного архива для собственной верификации. Используйте уже доверенный Workspace release verifier (или независимый проверенный verifier) с заранее закреплённым deploy/release-public-key.txt. Проверить manifest: product, format, Linux x86_64 platform, rootless_docker, stable channel, version, git_sha, schema из исходников текущего проверенного commit (11 или 12, migration compatibility 9–current; неизвестная будущая схема блокирует сборку), file hashes и ожидаемые role/path. Не устанавливать TEST, даже если его собственная подпись корректна.
 
 Локальная сборка (только чистый проверенный checkout; Rust 1.100.0 по rust-toolchain.toml, Node 24, Python 3.11+, cc, file, readelf):
 
@@ -31,8 +34,38 @@ Workflow linux-package запускается только вручную, conte
 
 ## CTL agreement / hand-off
 
-CTL upstream #30 должен предоставить проверяемый dist/workspacectl, supported Linux x86_64, immutable CTL commit и SHA-256 exact bytes. До этого **BLOCKED**: нет vendored file, нет operator pin и не выдаём status/doctor/update --check через CTL за работающий.
+CTL работает с согласованным Linux-контрактом `workspacectl`: update --check
+читает exact-main verified-CI transport, update проверяет наружную и внутреннюю
+подпись, inventory и ELF до исполнения, фиксирует immutable release generation,
+закрывает admission, quiesce и проверяет root-only Unix status. Для запуска
+native Linux layout обязательны root-owned `/srv/alxprgs/workspace/authority`,
+`admission.lock` и временная `admission.closed` (не заменять inode lock). Shared
+flock удерживается в фоновых jobs/builds, OAuth blocking storage, HTTP/MCP и
+reaper; CTL exclusive flock гарантирует drain. При закрытом admission начало
+нового native service требует root-owned per-boot SHA+transaction-bound
+`/run/alxprgs-workspace-start.authority`. Unix socket
+`/run/user/<UID>/workspace-operator.sock` принимает только root peer, не
+публикуется через HTTP. `Q` требует закрытый marker и фактический exclusive
+flock, завершает только данный instance compute/egress; `S` отдаёт bounded
+identity/readiness. `migrate-staging --directory` мигрирует только отдельную
+копию SQLite, отказывается от canonical native live/alias/hardlink.
 
-Требуемый будущий контракт операции: install проверяет signature/hash/platform/schema и isolation before writes; update --check только read-only; update с явным согласованием прекращает новые jobs, дожидается подтверждённого drain, снимает consistent private backup, stage-verify, атомарно заменяет root-owned binaries (сохранить прежние), migration on copy, затем health+ready+runtime/SSO, rollback при отказе. restart не убивает чужие сервисы. status/doctor показывают release, schema, runtime quotas и readiness без secrets; backup и restore проверяют instance ID и hash. Rollback восстанавливает matching DB/binaries/config и не теряет новые данные без отдельного согласования. Никакого конфликта между встроенным updater и CTL на Linux; не включать автоматические обновления.
+CTL full backup шифрует control/workspace assets и standalone WAL snapshot;
+restore stage проверяет AEAD и восстанавливает все поддержанные файлы. Реальная
+активация full restore требует явного `--activate --allow-data-restore`, того же
+host/UID/subid/filesystem/quota/instance, конфигурации и project mapping, а также
+достаточного места для сохранения обеих поколений. Старые control/data
+сохраняются в отдельном защищённом поколении плюс authenticated encrypted safety
+backup; quota hard limits не ослабляются. Значения project IDs не используются
+повторно (монотонный счётчик SQLite и отдельный root-owned retained-projects.json
+для восстановления старого DB); quota clear запрещён для retained ID. Очистка
+старых поколений не автоматическая, их inode/block usage учитывается. При
+неподтверждённой quota/readiness admission остаётся закрытым. Детали см. в
+[CTL native Workspace operator](https://github.com/alxprgstech/ctl/blob/main/docs/workspace-operator.md).
 
-Приёмка: manual Linux clean install, signed update, invalid signature refusal, rollback, cold host reboot/rootless services, real quota hard-limit/inode probe, live SSO и отсутствие воздействия MP/SSO — **NOT VERIFIED**; нужны согласованные владелец и стенд. Не запускайте production или release ради этой документации.
+Контракт не означает фактическую production установку: реальный exact-main
+подписанный CI transport, owner key enrollment, native Linux clean install,
+signed update, invalid signature refusal, rollback/full restore,
+cold host reboot/rootless services, real quota hard-limit/inode probe и live SSO
+с изоляцией MP/SSO — **NOT VERIFIED**; нужны согласованные владелец и стенд.
+Не запускайте production или release ради этой документации.

@@ -1,5 +1,7 @@
 name: linux-package
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
@@ -14,16 +16,17 @@ permissions:
   contents: read
 jobs:
   package:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # Configure this protected environment with required owner review and
     # allowed refs before storing any production key in it.
     environment: ${{ inputs.sign && 'release-signing' || 'release-test' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
@@ -57,12 +60,58 @@ jobs:
           fi
           unset SIGNING_KEY
           bash scripts/build-linux-release.sh package
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: workspace-linux-x86_64-${{ inputs.sign && 'signed' || 'TEST' }}
           path: |
             dist/workspace-*-linux-x86_64*.zip
             dist/workspace-*-linux-x86_64*.zip.sha256
             dist/workspace-*-linux-x86_64-TEST.zip.test-public-key.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  verified-ci:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Pin repository toolchain
+        run: |
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+      - name: Test native build without signing credentials
+        run: |
+          cargo test --workspace --locked
+          EXPECTED_COMMIT="$GITHUB_SHA" bash scripts/build-linux-release.sh build
+      - name: Sign stable package and exact CI delivery
+        env:
+          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY_PKCS8_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$SIGNING_KEY" ]]
+          PACKAGE_KEY=$(mktemp "$RUNNER_TEMP/workspace-release-key.XXXXXXXX")
+          trap 'rm -f -- "$PACKAGE_KEY"' EXIT
+          printf '%s' "$SIGNING_KEY" | base64 --decode > "$PACKAGE_KEY"
+          unset SIGNING_KEY
+          PACKAGE_SIGN=true PACKAGE_KEY="$PACKAGE_KEY" EXPECTED_COMMIT="$GITHUB_SHA" bash scripts/build-linux-release.sh package
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          python3 scripts/sign-native-delivery.py "dist/workspace-$version-linux-x86_64.zip" dist/native-verified-ci "$PACKAGE_KEY" "$version"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: workspace-verified-ci-${{ github.sha }}-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/native-verified-ci/manifest.json
+            dist/native-verified-ci/manifest.sig
+            dist/native-verified-ci/workspace-linux-x86_64.zip
           if-no-files-found: error
           retention-days: 7

@@ -66,6 +66,10 @@ pub async fn call(
     name: &str,
     arguments: &Map<String, Value>,
 ) -> Result<Value, ToolError> {
+    let _permit = services
+        .admission
+        .enter()
+        .map_err(|_| ToolError::unavailable("maintenance"))?;
     if !matches!(name, "server_info" | "capabilities_list") {
         authenticated(caller)?;
     }
@@ -343,6 +347,10 @@ async fn workspace_create(
         ));
     }
 
+    let permit = services
+        .admission
+        .enter()
+        .map_err(|_| ToolError::unavailable("maintenance"))?;
     let workspace = manager
         .reserve(caller.user_id, &request)
         .await
@@ -358,6 +366,7 @@ async fn workspace_create(
     let id = workspace.id.clone();
 
     tokio::spawn(async move {
+        let _permit = permit;
         if let Err(error) = prepare.prepare(&id).await {
             tracing::warn!(%error, workspace = id, "Workspace preparation failed");
         }
@@ -880,6 +889,7 @@ mod tests {
 
     fn services() -> GatewayServices {
         GatewayServices {
+            admission: crate::native_operator::Gate::default(),
             schema_version: 10,
             runtime: Arc::new(workspace_runtime::status::RuntimeMonitor::new(
                 None,

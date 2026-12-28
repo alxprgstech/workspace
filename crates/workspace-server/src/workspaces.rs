@@ -10,8 +10,9 @@ use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -231,9 +232,12 @@ impl Store {
             return Err(WorkspaceError::LimitReached);
         }
 
-        workspace.project_id = next_project_id_in(&transaction)?;
+        let external_floor = crate::native_operator::retained_project_floor(&self.data_dir)
+            .map_err(|e| WorkspaceError::Storage(e.to_string()))?;
+        workspace.project_id = next_project_id_in(&transaction, external_floor)?;
 
         insert_in(&transaction, workspace)?;
+        transaction.execute("INSERT INTO settings(key,value) VALUES ('quota.project.high_water',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![workspace.project_id.to_string()]).map_err(map_sqlite)?;
         if track_image {
             crate::builds::reserve(&transaction, &workspace.id).map_err(map_sqlite)?;
         }
@@ -311,7 +315,9 @@ impl Store {
     pub fn next_project_id(&self) -> Result<u32, WorkspaceError> {
         let connection = self.connection()?;
 
-        next_project_id_in(&connection)
+        let external_floor = crate::native_operator::retained_project_floor(&self.data_dir)
+            .map_err(|e| WorkspaceError::Storage(e.to_string()))?;
+        next_project_id_in(&connection, external_floor)
     }
 
     pub fn set_state(
@@ -411,6 +417,49 @@ impl Store {
             .map_err(map_sqlite)?;
 
         Ok(())
+    }
+
+    fn finish_mode_change(
+        &self,
+        id: &str,
+        request: &UpdateRequest,
+        mode: ExecutionMode,
+    ) -> Result<(), WorkspaceError> {
+        let connection = self.connection()?;
+        let next = WorkspaceState::Created;
+        let changed = connection.execute(
+            "UPDATE workspaces SET name=COALESCE(?2,name), ttl_seconds=COALESCE(?3,ttl_seconds),
+                expires_at_unix=CASE WHEN ?3 IS NULL THEN expires_at_unix ELSE unixepoch()+?3 END,
+                pinned=COALESCE(?4,pinned), execution_mode=?5, state=?6, container_name=NULL,
+                error=NULL, updated_at_unix=unixepoch() WHERE id=?1 AND state='stopping'",
+            params![id, request.name.as_deref().map(str::trim), request.ttl_seconds.map(|v|v as i64),
+                request.pinned.map(i64::from),mode.as_str(),next.as_str()]
+        ).map_err(map_sqlite)?;
+        if changed != 1 {
+            return Err(WorkspaceError::Invalid("workspace mode transition lost"));
+        }
+        Ok(())
+    }
+
+    fn begin_expiry(&self, id: &str, now: i64) -> Result<bool, WorkspaceError> {
+        let connection = self.connection()?;
+        let changed = connection.execute(
+            "UPDATE workspaces SET state='deleting',error='time to live elapsed',updated_at_unix=unixepoch()
+             WHERE id=?1 AND pinned=0 AND expires_at_unix<=?2
+             AND state NOT IN ('preparing','starting','stopping','deleting')
+             AND NOT EXISTS(SELECT 1 FROM jobs WHERE workspace_id=?1 AND state IN ('queued','running'))",
+            params![id,now]).map_err(map_sqlite)?;
+        Ok(changed == 1)
+    }
+
+    fn begin_idle_stop(&self, id: &str, cutoff: i64) -> Result<bool, WorkspaceError> {
+        let connection = self.connection()?;
+        let changed = connection.execute(
+            "UPDATE workspaces SET state='stopping',updated_at_unix=unixepoch()
+             WHERE id=?1 AND execution_mode='persistent' AND state='idle' AND last_activity_unix<=?2
+             AND NOT EXISTS(SELECT 1 FROM jobs WHERE workspace_id=?1 AND state IN ('queued','running'))",
+            params![id,cutoff]).map_err(map_sqlite)?;
+        Ok(changed == 1)
     }
 
     pub fn delete(&self, id: &str) -> Result<bool, WorkspaceError> {
@@ -557,25 +606,39 @@ fn count_owned_in(connection: &Connection, owner: &str) -> Result<u32, Workspace
     Ok(count as u32)
 }
 
-fn next_project_id_in(connection: &Connection) -> Result<u32, WorkspaceError> {
+fn next_project_id_in(connection: &Connection, external_floor: u32) -> Result<u32, WorkspaceError> {
     let maximum: Option<i64> = connection
         .query_row("SELECT max(project_id) FROM workspaces", [], |row| {
             row.get(0)
         })
         .map_err(map_sqlite)?;
-
-    let next = match maximum {
-        Some(value) => (value as u32).saturating_add(1),
-        None => workspace_runtime::quota::FIRST_WORKSPACE_PROJECT_ID,
-    };
-
-    if next > workspace_runtime::quota::MAX_PROJECT_ID {
+    let recorded: Option<String> = connection
+        .query_row(
+            "SELECT value FROM settings WHERE key='quota.project.high_water'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite)?;
+    let minimum = workspace_runtime::quota::FIRST_WORKSPACE_PROJECT_ID - 1;
+    let upper = workspace_runtime::quota::MAX_PROJECT_ID;
+    let maximum = maximum
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| WorkspaceError::Storage("invalid project id floor".into()))?
+        .unwrap_or(minimum);
+    let recorded = recorded
+        .map(|v| v.parse::<u32>())
+        .transpose()
+        .map_err(|_| WorkspaceError::Storage("invalid recorded project id floor".into()))?
+        .unwrap_or(minimum);
+    let floor = maximum.max(recorded).max(external_floor).max(minimum);
+    if maximum > upper || recorded > upper || external_floor > upper || floor >= upper {
         return Err(WorkspaceError::Storage(
             "no project identifiers left on this instance".into(),
         ));
     }
-
-    Ok(next)
+    Ok(floor + 1)
 }
 
 fn insert_in(connection: &Connection, workspace: &Workspace) -> Result<(), WorkspaceError> {
@@ -663,6 +726,7 @@ pub struct Manager {
     runtime: Arc<dyn WorkspaceRuntime>,
     settings: ManagerSettings,
     images: Option<Arc<crate::images::ImageBuilder>>,
+    deletion_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl Manager {
@@ -676,6 +740,7 @@ impl Manager {
             runtime,
             settings,
             images: None,
+            deletion_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -916,41 +981,36 @@ impl Manager {
             None => None,
         };
 
-        let mode_changed = new_mode.is_some_and(|mode| mode != workspace.execution_mode);
-
-        if mode_changed {
-            if self.store.has_active_jobs(id)? {
-                return Err(WorkspaceError::Busy);
-            }
-
-            if workspace.state.holds_compute() {
-                self.runtime.stop_container(&workspace).await?;
-                self.store.set_container(id, None)?;
-            }
+        if request
+            .ttl_seconds
+            .is_some_and(|ttl| !(60..=i64::MAX as u64 / 2).contains(&ttl))
+        {
+            return Err(WorkspaceError::Invalid(
+                "ttl must be within the supported range",
+            ));
         }
-
-        if request.ttl_seconds.is_some_and(|ttl| ttl < 60) {
-            return Err(WorkspaceError::Invalid("ttl must be at least 60 seconds"));
-        }
-
-        self.store.update(
-            id,
-            request.name.as_deref().map(str::trim),
-            request.ttl_seconds,
-            request.pinned,
-            new_mode,
-        )?;
-
-        if mode_changed {
-            let refreshed = self.store.get(id)?.ok_or(WorkspaceError::NotFound)?;
-
-            if refreshed.execution_mode == ExecutionMode::Persistent
-                && refreshed.state == WorkspaceState::Idle
+        if let Some(mode) = new_mode.filter(|mode| *mode != workspace.execution_mode) {
+            // Atomically fence job submission, deletion and reaping before any
+            // container stop. Refresh authoritative parameters after fencing.
+            self.store.begin_stop(id)?;
+            let fenced = self.store.get(id)?.ok_or(WorkspaceError::NotFound)?;
+            if (workspace.state.holds_compute() || fenced.container_name.is_some())
+                && let Err(error) = self.runtime.stop_container(&fenced).await
             {
-                self.store.set_state(id, WorkspaceState::Stopped, None)?;
-            } else {
-                self.store.set_state(id, WorkspaceState::Created, None)?;
+                let _ = self
+                    .store
+                    .set_state(id, WorkspaceState::Failed, Some(&error.to_string()));
+                return Err(error);
             }
+            self.store.finish_mode_change(id, request, mode)?;
+        } else {
+            self.store.update(
+                id,
+                request.name.as_deref().map(str::trim),
+                request.ttl_seconds,
+                request.pinned,
+                None,
+            )?;
         }
 
         self.store
@@ -1021,21 +1081,34 @@ impl Manager {
     /// Each step is idempotent, so a retry after a partial failure is safe. A
     /// container stop that cannot be confirmed aborts the sequence with the row
     /// still present: the project id and storage stay accounted for.
-    async fn finalize_delete(&self, workspace: &Workspace) -> Result<(), WorkspaceError> {
-        self.runtime
-            .stop_container(workspace)
-            .await
-            .map_err(|error| {
-                WorkspaceError::Storage(format!(
-                    "the workspace container could not be stopped; deletion will be retried: {error}"
-                ))
-            })?;
-
-        self.store.set_container(&workspace.id, None)?;
-        self.runtime.release_storage(workspace).await?;
-        self.store.delete(&workspace.id)?;
-
-        Ok(())
+    async fn finalize_delete(&self, workspace: &Workspace) -> Result<bool, WorkspaceError> {
+        let lock = {
+            let mut locks = self.deletion_locks.lock().unwrap();
+            locks.retain(|_, entry| entry.strong_count() > 0);
+            match locks.get(&workspace.id).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(workspace.id.clone(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        let _guard = lock.lock().await;
+        // A second HTTP/MCP/reaper finalizer must re-read after acquiring the
+        // lock. Never clear a project id from a stale row after it was reused.
+        let Some(current) = self.store.get(&workspace.id)? else {
+            return Ok(false);
+        };
+        if current.state != WorkspaceState::Deleting || current.project_id != workspace.project_id {
+            return Err(WorkspaceError::Invalid(
+                "workspace deletion identity changed",
+            ));
+        }
+        self.runtime.stop_container(&current).await.map_err(|error| WorkspaceError::Storage(format!("the workspace container could not be stopped; deletion will be retried: {error}")))?;
+        self.store.set_container(&current.id, None)?;
+        self.runtime.release_storage(&current).await?;
+        self.store.delete(&current.id)
     }
 
     /// Bring a stopped workspace back to a usable state.
@@ -1126,7 +1199,8 @@ impl Manager {
                 // and its project id were kept on purpose, so retrying here is
                 // both safe and required.
                 match self.finalize_delete(&workspace).await {
-                    Ok(()) => deleted += 1,
+                    Ok(true) => deleted += 1,
+                    Ok(false) => {}
                     Err(error) => {
                         tracing::warn!(%error, workspace = %workspace.id, "pending deletion could not be finished");
                     }
@@ -1136,23 +1210,15 @@ impl Manager {
             }
 
             if workspace.is_expired_at(now) {
-                if self.store.has_active_jobs(&workspace.id)? {
-                    continue;
-                }
-
-                let _ = self.store.set_state(
-                    &workspace.id,
-                    WorkspaceState::Expired,
-                    Some("time to live elapsed"),
-                );
-
-                match self.delete_expired(&workspace).await {
-                    Ok(()) => deleted += 1,
-                    Err(error) => {
-                        tracing::warn!(%error, workspace = %workspace.id, "expired workspace cleanup failed");
+                if self.store.begin_expiry(&workspace.id, now)? {
+                    match self.delete_expired(&workspace).await {
+                        Ok(true) => deleted += 1,
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, workspace = %workspace.id, "expired workspace cleanup failed")
+                        }
                     }
                 }
-
                 continue;
             }
 
@@ -1163,16 +1229,30 @@ impl Manager {
                 && workspace.state == WorkspaceState::Idle
                 && idle_for >= idle_limit
             {
-                if self.store.has_active_jobs(&workspace.id)? {
+                if !self
+                    .store
+                    .begin_idle_stop(&workspace.id, now.saturating_sub(idle_limit))?
+                {
                     continue;
                 }
-
-                if self.runtime.stop_container(&workspace).await.is_ok() {
-                    let _ = self.store.set_container(&workspace.id, None);
-                    let _ = self
-                        .store
-                        .set_state(&workspace.id, WorkspaceState::Stopped, None);
-                    stopped += 1;
+                let current = self
+                    .store
+                    .get(&workspace.id)?
+                    .ok_or(WorkspaceError::NotFound)?;
+                match self.runtime.stop_container(&current).await {
+                    Ok(()) => {
+                        self.store.set_container(&current.id, None)?;
+                        self.store
+                            .set_state(&current.id, WorkspaceState::Stopped, None)?;
+                        stopped += 1;
+                    }
+                    Err(error) => {
+                        self.store.set_state(
+                            &current.id,
+                            WorkspaceState::Failed,
+                            Some(&error.to_string()),
+                        )?;
+                    }
                 }
             }
         }
@@ -1180,11 +1260,13 @@ impl Manager {
         Ok((deleted, stopped))
     }
 
-    async fn delete_expired(&self, workspace: &Workspace) -> Result<(), WorkspaceError> {
+    async fn delete_expired(&self, workspace: &Workspace) -> Result<bool, WorkspaceError> {
         // Same ordering as an explicit delete: the container must be gone
         // before its storage and quota are released.
-        self.finalize_delete(workspace).await?;
-
+        let removed = self.finalize_delete(workspace).await?;
+        if !removed {
+            return Ok(false);
+        }
         let _ = self.store.audit(
             "system",
             "workspace.expire",
@@ -1193,7 +1275,7 @@ impl Manager {
             Some("ttl elapsed"),
         );
 
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1235,6 +1317,12 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
+    struct Pause {
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[derive(Default)]
     struct FakeRuntime {
         prepared: Mutex<Vec<String>>,
         released: Mutex<Vec<String>>,
@@ -1244,6 +1332,8 @@ mod tests {
         fail_start: Mutex<Option<String>>,
         fail_stop: Mutex<Option<String>>,
         fail_release: Mutex<Option<String>>,
+        stop_pause: Mutex<Option<Arc<Pause>>>,
+        release_pause: Mutex<Option<Arc<Pause>>>,
         usage: Mutex<Option<QuotaSnapshot>>,
     }
 
@@ -1264,6 +1354,11 @@ mod tests {
                 return Err(WorkspaceError::Storage(message.clone()));
             }
 
+            let pause = self.release_pause.lock().unwrap().clone();
+            if let Some(pause) = pause {
+                pause.entered.notify_one();
+                pause.resume.notified().await;
+            }
             self.released.lock().unwrap().push(workspace.id.clone());
 
             Ok(())
@@ -1284,6 +1379,11 @@ mod tests {
                 return Err(WorkspaceError::RuntimeUnavailable(message.clone()));
             }
 
+            let pause = self.stop_pause.lock().unwrap().clone();
+            if let Some(pause) = pause {
+                pause.entered.notify_one();
+                pause.resume.notified().await;
+            }
             self.stopped.lock().unwrap().push(workspace.id.clone());
 
             Ok(())
@@ -1885,6 +1985,165 @@ mod tests {
         assert_eq!(updated.execution_mode, ExecutionMode::Ephemeral);
         assert_eq!(updated.state, WorkspaceState::Created);
         assert_eq!(fixture.runtime.stopped.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_mode_update_ttl_does_not_stop_compute() {
+        let fixture = fixture();
+        let mut create = request();
+        create.execution_mode = Some("persistent".into());
+        let workspace = fixture
+            .manager
+            .create(&fixture.owner, &create)
+            .await
+            .unwrap();
+        let result = fixture
+            .manager
+            .update(
+                &fixture.owner,
+                &workspace.id,
+                &UpdateRequest {
+                    ttl_seconds: Some(1),
+                    execution_mode: Some("ephemeral".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(fixture.runtime.stopped.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture
+                .manager
+                .owned(&fixture.owner, &workspace.id)
+                .unwrap()
+                .execution_mode,
+            ExecutionMode::Persistent
+        );
+    }
+
+    #[tokio::test]
+    async fn mode_change_fences_job_submission_and_delete_during_stop() {
+        let fixture = fixture();
+        let mut create = request();
+        create.execution_mode = Some("persistent".into());
+        let workspace = fixture
+            .manager
+            .create(&fixture.owner, &create)
+            .await
+            .unwrap();
+        let pause = Arc::new(Pause::default());
+        *fixture.runtime.stop_pause.lock().unwrap() = Some(pause.clone());
+        let update_request = UpdateRequest {
+            execution_mode: Some("ephemeral".into()),
+            ..Default::default()
+        };
+        let change = fixture
+            .manager
+            .update(&fixture.owner, &workspace.id, &update_request);
+        let concurrent = async {
+            pause.entered.notified().await;
+            assert_eq!(
+                fixture
+                    .manager
+                    .owned(&fixture.owner, &workspace.id)
+                    .unwrap()
+                    .state,
+                WorkspaceState::Stopping
+            );
+            let job = crate::jobs::JobStore::new(fixture._directory.path()).insert(
+                &fixture.owner,
+                &workspace.id,
+                &crate::jobs::ExecRequest {
+                    argv: vec!["true".into()],
+                    cwd: String::new(),
+                    env: Vec::new(),
+                    timeout_seconds: None,
+                    idempotency_key: None,
+                },
+                30,
+            );
+            assert!(job.is_err());
+            assert!(
+                fixture
+                    .manager
+                    .delete(&fixture.owner, &workspace.id)
+                    .await
+                    .is_err()
+            );
+            pause.resume.notify_one();
+        };
+        let (updated, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(change, concurrent)
+        })
+        .await
+        .unwrap();
+        assert_eq!(updated.unwrap().execution_mode, ExecutionMode::Ephemeral);
+        assert_eq!(fixture.runtime.stopped.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn deleted_project_id_is_never_reallocated() {
+        let fixture = fixture();
+        let first = fixture
+            .manager
+            .create(&fixture.owner, &request())
+            .await
+            .unwrap();
+        fixture
+            .manager
+            .delete(&fixture.owner, &first.id)
+            .await
+            .unwrap();
+        let second = fixture
+            .manager
+            .create(&fixture.owner, &request())
+            .await
+            .unwrap();
+        assert!(second.project_id > first.project_id);
+        assert_eq!(
+            fixture.manager.store().next_project_id().unwrap(),
+            second.project_id + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_reaper_cannot_finalize_deleted_project_twice() {
+        let fixture = fixture();
+        let workspace = fixture
+            .manager
+            .create(&fixture.owner, &request())
+            .await
+            .unwrap();
+        let pause = Arc::new(Pause::default());
+        *fixture.runtime.release_pause.lock().unwrap() = Some(pause.clone());
+        let deletion = fixture.manager.delete(&fixture.owner, &workspace.id);
+        let concurrent = async {
+            pause.entered.notified().await;
+            let reap = fixture.manager.reap(i64::MAX / 2);
+            tokio::pin!(reap);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), &mut reap)
+                    .await
+                    .is_err()
+            );
+            pause.resume.notify_one();
+            assert_eq!(reap.await.unwrap(), (0, 0));
+        };
+        let (deleted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(deletion, concurrent)
+        })
+        .await
+        .unwrap();
+        deleted.unwrap();
+        assert_eq!(fixture.runtime.released.lock().unwrap().len(), 1);
+        assert!(
+            fixture
+                .manager
+                .store()
+                .get(&workspace.id)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
