@@ -27,6 +27,7 @@ import { JobsPage } from './pages/Jobs.tsx'
 import { FilesPage } from './pages/Files.tsx'
 import { ArtifactsPage } from './pages/Artifacts.tsx'
 import { SettingsPage } from './pages/Settings.tsx'
+import { DependencyCachePage } from './pages/DependencyCache.tsx'
 import { UpdatesPage } from './pages/Updates.tsx'
 import { dispatchRefresh } from './pages/shared.tsx'
 
@@ -36,6 +37,7 @@ const PAGE_TITLES: Record<PageId, MessageKey> = {
   jobs: 'nav.jobs',
   files: 'nav.files',
   artifacts: 'nav.artifacts',
+  'dependency-cache': 'nav.dependencyCache',
   settings: 'nav.settings',
   updates: 'nav.updates',
 }
@@ -407,6 +409,12 @@ function WorkspaceApp() {
         {visited.has('artifacts') && (
           <div className="page-host" hidden={route.page !== 'artifacts'}>
             <ArtifactsPage active={route.page === 'artifacts'} />
+          </div>
+        )}
+
+        {visited.has('dependency-cache') && (
+          <div className="page-host" hidden={route.page !== 'dependency-cache'}>
+            <DependencyCachePage active={route.page === 'dependency-cache'} admin={session.user.role==='admin'} userId={session.user.id} />
           </div>
         )}
 

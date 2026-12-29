@@ -172,6 +172,32 @@ impl Downloader {
         }
     }
 
+    /// Package paths were canonicalized by the cache. Disallow redirects
+    /// entirely: neither another host nor a private registry is a cache source.
+    pub(crate) async fn public_package_response(
+        &self,
+        url: &str,
+    ) -> Result<reqwest::Response, FilesError> {
+        let parsed = ParsedUrl::parse(url)?;
+        if !self.allowed(&parsed.host) {
+            return Err(FilesError::Invalid("package host not allowlisted"));
+        }
+        let addresses = resolve_public(&parsed.host, parsed.port).await?;
+        let response = build_client(&parsed.host, addresses.first().copied())?
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| FilesError::Invalid("package download failed"))?;
+        if !response.status().is_success() {
+            return Err(FilesError::Invalid("package download failed"));
+        }
+        Ok(response)
+    }
+
+    pub(crate) fn package_host_allowed(&self, host: &str) -> bool {
+        self.allowed(host)
+    }
+
     fn allowed(&self, host: &str) -> bool {
         self.allowlist
             .iter()

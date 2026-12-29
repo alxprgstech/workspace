@@ -178,7 +178,8 @@ fn collect(input: &Path) -> Result<Vec<Collected>, ReleaseError> {
             validate_relative_path(&relative)?;
 
             let role = match relative.as_str() {
-                "workspace.exe" | "workspace" => FileRole::WindowsBinary,
+                "workspace.exe" => FileRole::WindowsBinary,
+                "workspace" => FileRole::LinuxBinary,
                 "linux/workspace-helper" => FileRole::RuntimeHelper,
                 "linux/workspace-egress" => FileRole::RuntimeEgress,
                 "deploy/alxprgs-quota" => FileRole::QuotaHelper,
@@ -220,11 +221,32 @@ pub fn build_package(
         return Err(ReleaseError::Invalid("release input is empty".into()));
     }
 
-    for required in [
-        FileRole::WindowsBinary,
-        FileRole::RuntimeHelper,
-        FileRole::RuntimeEgress,
-    ] {
+    let linux = collected
+        .iter()
+        .any(|file| file.role == FileRole::LinuxBinary);
+    let windows = collected
+        .iter()
+        .any(|file| file.role == FileRole::WindowsBinary);
+    if linux == windows {
+        return Err(ReleaseError::Invalid(
+            "release must contain exactly one native server binary".into(),
+        ));
+    }
+    let binary = if linux {
+        FileRole::LinuxBinary
+    } else {
+        FileRole::WindowsBinary
+    };
+    if linux
+        && !collected
+            .iter()
+            .any(|file| file.role == FileRole::QuotaHelper)
+    {
+        return Err(ReleaseError::Invalid(
+            "Linux release must contain quota helper".into(),
+        ));
+    }
+    for required in [binary, FileRole::RuntimeHelper, FileRole::RuntimeEgress] {
         if !collected.iter().any(|file| file.role == required) {
             return Err(ReleaseError::Invalid(format!(
                 "release input is missing the {required:?} component"
@@ -251,8 +273,19 @@ pub fn build_package(
         channel: options.channel.clone(),
         schema_version: options.schema_version,
         compatibility: Compatibility {
-            platforms: vec!["windows-x86_64".into()],
-            runtime: vec!["wsl2".into(), "none".into()],
+            platforms: vec![if linux {
+                "linux-x86_64".into()
+            } else {
+                "windows-x86_64".into()
+            }],
+            runtime: vec![
+                if linux {
+                    "rootless_docker".into()
+                } else {
+                    "wsl2".into()
+                },
+                "none".into(),
+            ],
             min_database_schema: options.min_schema,
             max_database_schema: options.max_schema,
             min_updater_format: MANIFEST_FORMAT,
@@ -496,6 +529,51 @@ mod tests {
         .unwrap();
 
         assert_eq!(first, fs::read(&output).unwrap());
+    }
+
+    #[test]
+    fn native_linux_package_has_separate_signed_platform_roles() {
+        let directory = tempfile::tempdir().unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        fixture(directory.path());
+        fs::remove_file(directory.path().join("workspace.exe")).unwrap();
+        fs::write(directory.path().join("workspace"), b"linux-binary").unwrap();
+        let public = keygen(keys.path(), false).unwrap();
+        let trust = TrustAnchor::from_base64(&public, "test".into()).unwrap();
+        let output = keys.path().join("linux.zip");
+        let options = PackageOptions {
+            version: "0.2.0".into(),
+            git_sha: "660023c1685bc3234958c49c926dbf56fa972835".into(),
+            build_time_unix: 1_795_650_000,
+            channel: "stable".into(),
+            schema_version: 11,
+            min_schema: 9,
+            max_schema: 11,
+            changelog: vec!["linux".into()],
+        };
+        let key = keys.path().join(KEY_FILE);
+        let manifest = build_package(directory.path(), &output, &options, &key).unwrap();
+        assert_eq!(manifest.compatibility.platforms, vec!["linux-x86_64"]);
+        assert_eq!(
+            manifest.compatibility.runtime,
+            vec!["rootless_docker", "none"]
+        );
+        assert_eq!(
+            manifest.file(FileRole::LinuxBinary).unwrap().path,
+            "workspace"
+        );
+        assert!(manifest.file(FileRole::WindowsBinary).is_none());
+        let extracted = tempfile::tempdir().unwrap();
+        super::super::manifest::extract_zip(&output, extracted.path(), &trust, "test".into())
+            .unwrap();
+        let first = fs::read(&output).unwrap();
+        build_package(directory.path(), &output, &options, &key).unwrap();
+        assert_eq!(first, fs::read(&output).unwrap());
+        fs::write(directory.path().join("workspace.exe"), b"mixed").unwrap();
+        assert!(build_package(directory.path(), &output, &options, &key).is_err());
+        fs::remove_file(directory.path().join("workspace.exe")).unwrap();
+        fs::remove_file(directory.path().join("deploy/alxprgs-quota")).unwrap();
+        assert!(build_package(directory.path(), &output, &options, &key).is_err());
     }
 
     #[test]

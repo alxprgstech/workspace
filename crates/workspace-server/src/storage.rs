@@ -8,7 +8,7 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 const APPLICATION_ID: i64 = 0x414C5857;
 const MIN_SQLITE_VERSION: i32 = 3_051_003;
@@ -171,6 +171,9 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
         tx.execute_batch(MIGRATION_011)?;
     }
 
+    if version < 12 {
+        tx.execute_batch(include_str!("../migrations/0012_build_diagnostics.sql"))?;
+    }
     tx.commit()?;
 
     Ok(())
@@ -660,7 +663,7 @@ mod mcp_oauth_migration_tests {
 
         let info = initialize(dir.path()).unwrap();
 
-        assert_eq!(info.schema_version, 11);
+        assert_eq!(info.schema_version, SCHEMA_VERSION);
         assert_eq!(info.instance_id, "550e8400-e29b-41d4-a716-446655440000");
 
         let connection = open(dir.path()).unwrap();

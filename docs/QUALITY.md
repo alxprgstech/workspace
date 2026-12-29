@@ -88,7 +88,7 @@ npm audit
 
 - `storage::initialize` migrates forward in one `IMMEDIATE` transaction and
   creates a `backups/pre-schema<N>-*` snapshot before any upgrade.
-- Migrations are append-only; the current schema version is `11`.
+- Migrations are append-only; the current schema version is `12`.
 - Regression tests apply the historical migrations one by one and assert the
   resulting version, preserved data and rollback on failure.
 - A rollback of the binary requires restoring the matching database snapshot;
@@ -185,3 +185,22 @@ step that the executor is a descendant of the builder container's cgroup.
 The limits bound the BuildKit daemon and descendants, not all Docker engine
 import/export overhead or disk cache. Cache GC, image pinning for provisioning,
 and aggregate host budgets are separate deployment concerns (issue #20).
+
+### Image preparation diagnostics
+
+A workspace gets its own opaque build ID at reservation. Under the existing
+serialization lock a second request waits, then records reuse only if the
+immutable image identity still matches. Neither MCP tool triggers a build:
+`workspace_info` returns the ID and status, `build_status` reads it, and
+`build_logs` pages by zero-based event offset with `limit` 1–100. Both tools
+require `workspace:read` and the owner; an unknown and a foreign build look
+the same. Use `next_offset` for the next page. If history was lost,
+`truncated` is true and `first_offset` identifies the retained prefix boundary.
+
+Only categorized BuildKit messages and numeric step IDs are retained, never
+raw content, shell commands, credentials or paths. Streams are drained using
+fixed-size buffers; each workspace retains 256 events and completed records
+expire after seven days (also on workspace deletion). A restart marks
+interrupted builds failed, does not repeat the build and leaves completed
+diagnostics intact. The UI shows the last twelve events, without claiming a
+percentage. Cancellation of shared image builds is intentionally unsupported.

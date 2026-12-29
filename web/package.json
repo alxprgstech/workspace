@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test src/i18n/i18n.test.ts src/theme/theme.test.ts src/router/router.test.ts"
+    "test": "node --experimental-strip-types --test src/i18n/i18n.test.ts src/theme/theme.test.ts src/router/router.test.ts src/components/build-panel.test.mjs"
   },
   "keywords": [],
   "author": "ALXPRGS",

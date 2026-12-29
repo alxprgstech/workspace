@@ -236,6 +236,19 @@ async fn mcp_protocol_end_to_end() {
     assert!(scope.contains("workspace:read"));
     assert!(scope.contains("workspace:write"));
 
+    // A real build row owned by a different principal must be indistinguishable
+    // from a nonexistent build, even to this locally authenticated admin.
+    let db = rusqlite::Connection::open(workspace_server::storage::database_path(
+        &config.storage.data_dir,
+    ))
+    .unwrap();
+    db.execute_batch("INSERT INTO users (id,issuer,subject,created_at_unix,updated_at_unix)
+        VALUES ('foreign-owner','https://example.test','foreign',0,0);
+        INSERT INTO workspaces(id,owner_id,name,execution_mode,state,capabilities,image,network_mode,cpu_millis,memory_mib,pids,disk_mib,files,max_job_seconds,project_id,created_at_unix,updated_at_unix,last_activity_unix,ttl_seconds,expires_at_unix,pinned)
+        VALUES ('private-ws','foreign-owner','private','ephemeral','created','[]','base','none',100,64,16,128,1000,30,100,0,0,0,60,60,1);
+        INSERT INTO image_builds(id,workspace_id,state,stage,created,updated)
+        VALUES ('44444444-4444-4444-8444-444444444444','private-ws','ready','image_reused',unixepoch(),unixepoch());").unwrap();
+    drop(db);
     let server = tokio::spawn(async move { workspace_server::serve(config).await });
 
     let base = format!("http://127.0.0.1:{port}");
@@ -364,14 +377,27 @@ async fn mcp_protocol_end_to_end() {
         .collect();
 
     println!("tools: {names:?}");
-    assert_eq!(names.len(), 21, "{names:?}");
+    assert_eq!(names.len(), 27, "{names:?}");
+    assert_eq!(
+        names.len(),
+        names
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    );
 
     for required in [
+        "dependency_cache_stats",
+        "dependency_cache_list",
+        "dependency_cache_check",
+        "dependency_cache_prepare",
         "server_info",
         "capabilities_list",
         "workspace_create",
         "exec",
         "job_logs",
+        "build_status",
+        "build_logs",
         "file_write",
         "file_import",
         "url_import",
@@ -415,7 +441,10 @@ async fn mcp_protocol_end_to_end() {
     println!("server_info: {info}");
 
     assert_eq!(info["product"], "ALXPRGS Workspace");
-    assert_eq!(info["schema_version"], 11);
+    assert_eq!(
+        info["schema_version"],
+        workspace_server::storage::SCHEMA_VERSION
+    );
     assert!(info["runtime"].is_object());
     assert_eq!(called["result"]["isError"], false);
 
@@ -427,7 +456,8 @@ async fn mcp_protocol_end_to_end() {
         "ALXPRGS Workspace"
     );
     assert_eq!(
-        called["result"]["structuredContent"]["schema_version"], 11,
+        called["result"]["structuredContent"]["schema_version"],
+        workspace_server::storage::SCHEMA_VERSION,
         "structured content must carry the full payload"
     );
 
@@ -463,5 +493,16 @@ async fn mcp_protocol_end_to_end() {
         "a failed call must not carry structured success content"
     );
 
+    for name in ["build_status", "build_logs"] {
+        let response=post_mcp(&client,&base,&token,&session,json!({
+            "jsonrpc":"2.0","id":9,"method":"tools/call",
+            "params":{"name":name,"arguments":{"build_id":"44444444-4444-4444-8444-444444444444"}}
+        }).to_string()).await;
+        let result = body_of(&response.text().await.unwrap());
+        assert_eq!(result["result"]["isError"], true);
+        let payload: Value =
+            serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["error"], "build_not_found");
+    }
     server.abort();
 }

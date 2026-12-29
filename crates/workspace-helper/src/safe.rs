@@ -593,13 +593,21 @@ pub fn copy_between(
         return Err(error);
     }
 
+    let copied_hash = hex(&hasher.finalize());
+    if expected_sha256.is_some_and(|expected| !copied_hash.eq_ignore_ascii_case(expected)) {
+        let _ = target.dir.remove_file(&temporary);
+        return Err(HelperError::new(
+            helper::code::VERSION_MISMATCH,
+            "copied bytes do not match expected digest",
+        ));
+    }
     if let Err(error) = target.dir.rename(&temporary, &target.dir, target_path) {
         let _ = target.dir.remove_file(&temporary);
         return Err(map_io(error));
     }
 
     Ok(serde_json::json!({
-        "sha256": hex(&hasher.finalize()),
+        "sha256": copied_hash,
         "size": copied,
     }))
 }

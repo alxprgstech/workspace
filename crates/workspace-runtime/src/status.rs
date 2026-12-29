@@ -33,6 +33,10 @@ pub const ACCEPTANCE_TTL: Duration = Duration::from_secs(600);
 
 /// Project id reserved for the quota acceptance probe.
 pub const PROBE_PROJECT_ID: u32 = 1011;
+const PROBE_HARD_BYTES: u64 = 1024 * 1024;
+const PROBE_HARD_FILES: u64 = 16;
+// Tiny inode-probe writes must have ample block headroom to distinguish the limits.
+const PROBE_INODE_BLOCK_HEADROOM: u64 = 64 * 1024;
 
 /// One check, reported with the same identifier on every surface.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -957,7 +961,17 @@ impl RuntimeMonitor {
             .await?;
 
         quota::assign(host, PROBE_PROJECT_ID, id).await?;
-        quota::set_limits(host, PROBE_PROJECT_ID, 1024 * 1024, 16).await?;
+        quota::set_limits(host, PROBE_PROJECT_ID, PROBE_HARD_BYTES, PROBE_HARD_FILES).await?;
+        let initial = quota::show(host, PROBE_PROJECT_ID)
+            .await?
+            .ok_or_else(|| RuntimeError::Quota("quota report missing after set".into()))?;
+        verify_probe_limits(&initial)?;
+        // Both limits must be installed, with inode headroom for the block probe.
+        if initial.used_bytes >= PROBE_HARD_BYTES || initial.used_files >= PROBE_HARD_FILES - 1 {
+            return Err(RuntimeError::Quota(
+                "quota probe did not start with headroom".into(),
+            ));
+        }
 
         // A 2 MiB write into a 1 MiB quota must be refused by the filesystem.
         let oversized = vec![0u8; 2 * 1024 * 1024];
@@ -986,6 +1000,20 @@ impl RuntimeMonitor {
             )));
         }
 
+        // A failed oversized write must leave block headroom; otherwise a
+        // later refusal cannot independently demonstrate the inode limit.
+        let after_block = quota::show(host, PROBE_PROJECT_ID)
+            .await?
+            .ok_or_else(|| RuntimeError::Quota("quota report missing after block probe".into()))?;
+        verify_probe_limits(&after_block)?;
+        if after_block.used_bytes > PROBE_HARD_BYTES - PROBE_INODE_BLOCK_HEADROOM
+            || after_block.used_files >= PROBE_HARD_FILES
+        {
+            return Err(RuntimeError::Quota(
+                "no independent inode-probe headroom".into(),
+            ));
+        }
+
         // The inode quota must refuse further files too.
         let root = format!("{workspaces}/{id}");
         let mut refused = false;
@@ -1004,15 +1032,17 @@ impl RuntimeMonitor {
                 )
                 .await;
 
-            if let Err(RuntimeError::Helper { message, .. }) = outcome {
-                if is_quota_error(&message) {
+            match outcome {
+                Err(RuntimeError::Helper { message, .. }) if is_quota_error(&message) => {
                     refused = true;
                     break;
                 }
-
-                return Err(RuntimeError::Quota(format!(
-                    "unexpected helper failure during the inode probe: {message}"
-                )));
+                Err(error) => {
+                    return Err(RuntimeError::Quota(format!(
+                        "unexpected helper failure during the inode probe: {error}"
+                    )));
+                }
+                Ok(_) => {}
             }
         }
 
@@ -1025,10 +1055,11 @@ impl RuntimeMonitor {
         let usage = quota::show(host, PROBE_PROJECT_ID)
             .await?
             .ok_or_else(|| RuntimeError::Quota("quota report disappeared".into()))?;
+        verify_inode_probe(&usage)?;
 
         Ok(format!(
-            "block quota and inode quota refused writes as expected ({} bytes used)",
-            usage.used_bytes
+            "block quota and inode quota independently refused writes (hard_bytes={}, hard_files={}, used_bytes={}, used_files={})",
+            usage.hard_bytes, usage.hard_files, usage.used_bytes, usage.used_files
         ))
     }
 
@@ -1282,17 +1313,38 @@ echo "cpu_max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo none)"
 echo "uid_map=$(head -1 /proc/self/uid_map | tr -s ' ' ' ')"
 "#;
 
-/// Whether a helper failure is the filesystem refusing a write because of the
-/// hard quota (ENOSPC or EDQUOT).
+/// Whether the scoped helper reported EDQUOT, not a full filesystem (ENOSPC).
 fn is_quota_error(message: &str) -> bool {
-    [
-        "No space left",
-        "Disk quota",
-        "Quota exceeded",
-        "os error 122",
-    ]
-    .iter()
-    .any(|marker| message.contains(marker))
+    let message = message.to_ascii_lowercase();
+    ["disk quota exceeded", "quota exceeded", "os error 122"]
+        .iter()
+        .any(|marker| message.contains(marker))
+}
+
+fn verify_probe_limits(usage: &quota::QuotaUsage) -> Result<(), RuntimeError> {
+    if usage.project_id != PROBE_PROJECT_ID
+        || usage.soft_bytes != PROBE_HARD_BYTES
+        || usage.hard_bytes != PROBE_HARD_BYTES
+        || usage.soft_files != PROBE_HARD_FILES
+        || usage.hard_files != PROBE_HARD_FILES
+    {
+        return Err(RuntimeError::Quota(
+            "quota probe limits do not match the requested block and inode limits".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_inode_probe(usage: &quota::QuotaUsage) -> Result<(), RuntimeError> {
+    verify_probe_limits(usage)?;
+    if usage.used_bytes > PROBE_HARD_BYTES - PROBE_INODE_BLOCK_HEADROOM
+        || usage.used_files != PROBE_HARD_FILES
+    {
+        return Err(RuntimeError::Quota(
+            "inode refusal is not independently proven by the quota report".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Parse `key=value` lines plus `/proc/self/status` style `Key:\tvalue` lines.
@@ -1346,6 +1398,49 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_probe_requires_both_exact_limits_and_independent_inode_exhaustion() {
+        let expected = quota::QuotaUsage {
+            project_id: PROBE_PROJECT_ID,
+            used_bytes: 4096,
+            used_files: PROBE_HARD_FILES,
+            soft_bytes: PROBE_HARD_BYTES,
+            hard_bytes: PROBE_HARD_BYTES,
+            soft_files: PROBE_HARD_FILES,
+            hard_files: PROBE_HARD_FILES,
+        };
+        assert!(verify_inode_probe(&expected).is_ok());
+        let mut bad = expected.clone();
+        bad.hard_files = 0;
+        assert!(verify_probe_limits(&bad).is_err());
+        let mut bad = expected.clone();
+        bad.hard_bytes = 0;
+        assert!(verify_probe_limits(&bad).is_err());
+        let mut bad = expected.clone();
+        bad.soft_files = 1;
+        assert!(verify_probe_limits(&bad).is_err());
+        let mut bad = expected.clone();
+        bad.project_id += 1;
+        assert!(verify_probe_limits(&bad).is_err());
+        let mut bad = expected.clone();
+        bad.used_files -= 1;
+        assert!(verify_inode_probe(&bad).is_err());
+        let mut bad = expected.clone();
+        bad.used_bytes = PROBE_HARD_BYTES;
+        assert!(verify_inode_probe(&bad).is_err());
+        let mut bad = expected.clone();
+        bad.used_bytes = PROBE_HARD_BYTES - PROBE_INODE_BLOCK_HEADROOM + 1;
+        assert!(verify_inode_probe(&bad).is_err());
+    }
+
+    #[test]
+    fn quota_error_requires_edquot_not_full_filesystem() {
+        assert!(is_quota_error("Disk quota exceeded (os error 122)"));
+        assert!(is_quota_error("quota exceeded"));
+        assert!(!is_quota_error("No space left on device (os error 28)"));
+        assert!(!is_quota_error("Permission denied"));
+    }
 
     #[test]
     fn probe_output_parses_both_formats() {

@@ -26,3 +26,24 @@ packages = ["python3", "python3-pip", "python3-venv"]
 [ffmpeg]
 version = "7.1"
 packages = ["ffmpeg"]
+
+# Node.js upstream release checksums: https://nodejs.org/en/blog/release/v24.23.0
+[nodejs]
+version = "24.23.0"
+linux_x64_sha256 = "2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369"
+linux_arm64_sha256 = "2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b"
+
+# Must match the integrity-pinned npm lock and the project's Playwright version.
+[playwright]
+version = "1.64.1"
+# Matching browser metadata from the integrity-locked playwright-core npm package.
+# SHA-256 values computed from complete official HTTPS archive downloads.
+chrome_version = "156.0.8078.4"
+chromium_revision = "1248"
+ffmpeg_revision = "1013"
+linux_x64_chrome_sha256 = "43fd31766c7533a02dda2ded5ad50c2f861cd5400be7509c0abad71129f79d79"
+linux_x64_headless_sha256 = "c3e50596aef52c58f8fda3c6b3411c33d34c88b177b3ed1c2243359fd3b8ba20"
+linux_x64_ffmpeg_sha256 = "ee986434d158f74fb5d9c5ff1092026ceedb63f324fe90b5be89460926b7b679"
+linux_arm64_chrome_sha256 = "910a12fff6170202195f72ef3d353801c7063d301ab80b1f51b77d791fda60ce"
+linux_arm64_headless_sha256 = "81ab9d4d3c301dc5fdfb6c541b9e6632b16fc819a6a854460f40a76fe2b2c476"
+linux_arm64_ffmpeg_sha256 = "457360e803a7d8d5f8f7f5ecf562b2d338f6b4f7f86339d0c31938a451e8878b"

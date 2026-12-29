@@ -11,9 +11,9 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     str::FromStr,
 };
 
@@ -22,6 +22,7 @@ pub const SIGNATURE_FILE: &str = "workspace-release.sig";
 pub const MANIFEST_FORMAT: u32 = 1;
 pub const PRODUCT: &str = "ALXPRGS Workspace";
 pub const PLATFORM_WINDOWS_X64: &str = "windows-x86_64";
+pub const PLATFORM_LINUX_X64: &str = "linux-x86_64";
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -68,6 +69,7 @@ pub struct ManifestFile {
 #[serde(rename_all = "snake_case")]
 pub enum FileRole {
     WindowsBinary,
+    LinuxBinary,
     RuntimeHelper,
     RuntimeEgress,
     QuotaHelper,
@@ -166,25 +168,25 @@ impl Manifest {
 
         let compatibility = &self.compatibility;
 
-        if compatibility.platforms.is_empty() {
-            return Err(invalid("compatibility.platforms is empty"));
+        if compatibility.platforms.len() != 1 {
+            return Err(invalid("exactly one native release platform is required"));
         }
-
+        let linux = match compatibility.platforms[0].as_str() {
+            PLATFORM_WINDOWS_X64 => false,
+            PLATFORM_LINUX_X64 => true,
+            _ => return Err(invalid("unknown platform in compatibility")),
+        };
+        let expected = if linux { "rootless_docker" } else { "wsl2" };
         if !compatibility
-            .platforms
+            .runtime
             .iter()
-            .all(|value| value == PLATFORM_WINDOWS_X64 || value == "linux-x86_64")
-        {
-            return Err(invalid("unknown platform in compatibility"));
-        }
-
-        if compatibility.runtime.is_empty()
+            .any(|runtime| runtime == expected)
             || !compatibility
                 .runtime
                 .iter()
-                .all(|value| matches!(value.as_str(), "wsl2" | "rootless_docker" | "none"))
+                .all(|runtime| runtime == expected || runtime == "none")
         {
-            return Err(invalid("invalid runtime compatibility"));
+            return Err(invalid("runtime compatibility does not match the platform"));
         }
 
         if compatibility.min_database_schema == 0
@@ -223,7 +225,7 @@ impl Manifest {
         for file in &self.files {
             validate_relative_path(&file.path)?;
 
-            if !paths.insert(file.path.clone()) {
+            if !paths.insert(file.path.to_ascii_lowercase()) {
                 return Err(invalid("duplicate file path"));
             }
 
@@ -232,12 +234,28 @@ impl Manifest {
             if matches!(
                 file.role,
                 FileRole::WindowsBinary
+                    | FileRole::LinuxBinary
                     | FileRole::RuntimeHelper
                     | FileRole::RuntimeEgress
                     | FileRole::QuotaHelper
             ) && !roles.insert(file.role)
             {
                 return Err(invalid("duplicate singleton file role"));
+            }
+
+            let fixed_path = match file.role {
+                FileRole::WindowsBinary if !linux => Some("workspace.exe"),
+                FileRole::LinuxBinary if linux => Some("workspace"),
+                FileRole::WindowsBinary | FileRole::LinuxBinary => {
+                    return Err(invalid("native executable role does not match platform"));
+                }
+                FileRole::RuntimeHelper => Some("linux/workspace-helper"),
+                FileRole::RuntimeEgress => Some("linux/workspace-egress"),
+                FileRole::QuotaHelper => Some("deploy/alxprgs-quota"),
+                _ => None,
+            };
+            if fixed_path.is_some_and(|path| path != file.path) {
+                return Err(invalid("release component role has an unexpected path"));
             }
 
             if file.size == 0 || file.size > MAX_FILE_BYTES {
@@ -260,14 +278,19 @@ impl Manifest {
             }
         }
 
-        for role in [
-            FileRole::WindowsBinary,
-            FileRole::RuntimeHelper,
-            FileRole::RuntimeEgress,
-        ] {
+        let binary = if linux {
+            FileRole::LinuxBinary
+        } else {
+            FileRole::WindowsBinary
+        };
+        for role in [binary, FileRole::RuntimeHelper, FileRole::RuntimeEgress] {
             if !self.files.iter().any(|file| file.role == role) {
                 return Err(invalid("a required release component is missing"));
             }
+        }
+
+        if linux && self.file(FileRole::QuotaHelper).is_none() {
+            return Err(invalid("Linux release is missing the quota helper"));
         }
 
         Ok(())
@@ -324,32 +347,84 @@ impl std::fmt::Display for ReleaseVersion {
     }
 }
 
-/// Reject absolute paths, drive prefixes, backslashes and `..` components.
+/// Enforce one portable, unambiguous path grammar before extraction, including
+/// Windows device names, ADS, drive-relative paths, and case aliases.
 pub fn validate_relative_path(path: &str) -> Result<(), ManifestError> {
     let invalid = |message: &str| ManifestError::Invalid(message.to_owned());
-
     if path.is_empty() || path.len() > 512 {
         return Err(invalid("empty or overlong path"));
     }
-
-    if path.contains('\\') || path.contains('\0') || path.starts_with('/') {
-        return Err(invalid("release paths must use forward slashes"));
-    }
-
-    let candidate = Path::new(path);
-
-    if candidate.is_absolute() {
-        return Err(invalid("absolute paths are not allowed"));
-    }
-
-    for component in candidate.components() {
-        match component {
-            Component::Normal(_) => {}
-            _ => return Err(invalid("path traversal is not allowed")),
+    for component in path.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.ends_with('.')
+            || component.ends_with(' ')
+            || component.chars().any(|c| {
+                c.is_control() || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+            })
+        {
+            return Err(invalid("unsafe or ambiguous release path component"));
+        }
+        let base = component
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (base.len() == 4
+                && (base.starts_with("COM") || base.starts_with("LPT"))
+                && matches!(base.as_bytes()[3], b'1'..=b'9'))
+            || matches!(
+                base.as_str(),
+                "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
+            );
+        if device {
+            return Err(invalid("reserved Windows device name"));
         }
     }
-
     Ok(())
+}
+
+fn checked_package_path(root: &Path, relative: &str) -> Result<PathBuf, ManifestError> {
+    validate_relative_path(relative)?;
+    if !fs::symlink_metadata(root)?.file_type().is_dir() {
+        return Err(ManifestError::Invalid(
+            "package root must be a regular directory".into(),
+        ));
+    }
+    let mut path = root.to_path_buf();
+    let mut components = relative.split('/').peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        let ty = fs::symlink_metadata(&path)?.file_type();
+        if (components.peek().is_some() && !ty.is_dir())
+            || (components.peek().is_none() && !ty.is_file())
+        {
+            return Err(ManifestError::Invalid(
+                "package path is not a regular file beneath regular directories".into(),
+            ));
+        }
+    }
+    Ok(path)
+}
+
+fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, ManifestError> {
+    let f = File::open(path)?;
+    if f.metadata()?.len() > max {
+        return Err(ManifestError::Invalid(
+            "release metadata is too large".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    f.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(ManifestError::Invalid(
+            "release metadata is too large".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Ed25519 trust anchor.
@@ -468,17 +543,11 @@ pub fn verify_package(
     trust: &TrustAnchor,
     source: String,
 ) -> Result<VerifiedPackage, ManifestError> {
-    let manifest_path = root.join(MANIFEST_FILE);
-    let signature_path = root.join(SIGNATURE_FILE);
-
-    let manifest_bytes = fs::read(&manifest_path)?;
-
-    if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(ManifestError::Invalid("manifest is too large".into()));
-    }
-
-    let signature_text =
-        fs::read_to_string(&signature_path).map_err(|_| ManifestError::Signature)?;
+    let manifest_path = checked_package_path(root, MANIFEST_FILE)?;
+    let signature_path = checked_package_path(root, SIGNATURE_FILE)?;
+    let manifest_bytes = read_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
+    let signature_text = String::from_utf8(read_bounded(&signature_path, 1024)?)
+        .map_err(|_| ManifestError::Signature)?;
 
     let signature = STANDARD
         .decode(signature_text.trim())
@@ -493,7 +562,7 @@ pub fn verify_package(
     let manifest = Manifest::parse(&manifest_bytes)?;
 
     for file in &manifest.files {
-        let path = root.join(&file.path);
+        let path = checked_package_path(root, &file.path)?;
 
         let metadata = fs::symlink_metadata(&path).map_err(|error| ManifestError::File {
             path: file.path.clone(),
@@ -548,6 +617,12 @@ pub fn extract_zip(
     source: String,
 ) -> Result<VerifiedPackage, ManifestError> {
     fs::create_dir_all(target)?;
+    if !fs::symlink_metadata(target)?.file_type().is_dir() || fs::read_dir(target)?.next().is_some()
+    {
+        return Err(ManifestError::Invalid(
+            "archive target must be an empty regular directory".into(),
+        ));
+    }
 
     let file = File::open(archive_path)?;
 
@@ -573,10 +648,6 @@ pub fn extract_zip(
             .map_err(|error| ManifestError::Unsupported(error.to_string()))?
             .into_owned();
 
-        if name.ends_with('/') {
-            continue;
-        }
-
         if entry
             .unix_mode()
             .is_some_and(|mode| mode & 0o170000 == 0o120000)
@@ -585,7 +656,10 @@ pub fn extract_zip(
                 "symbolic links are not allowed in a release package".into(),
             ));
         }
-
+        if let Some(directory) = name.strip_suffix('/') {
+            validate_relative_path(directory)?;
+            continue;
+        }
         validate_relative_path(&name)?;
 
         total = total.saturating_add(entry.size());
@@ -614,6 +688,23 @@ pub fn extract_zip(
         _ => None,
     };
 
+    let mut names = BTreeSet::new();
+    for (_, name) in &entries {
+        let relative = match prefix.as_deref() {
+            Some(prefix) => name
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .ok_or_else(|| ManifestError::Invalid("inconsistent archive prefix".into()))?,
+            None => name.as_str(),
+        };
+        validate_relative_path(relative)?;
+        if !names.insert(relative.to_ascii_lowercase()) {
+            return Err(ManifestError::Invalid(
+                "duplicate or aliased archive path".into(),
+            ));
+        }
+    }
+
     for (index, name) in entries {
         let mut entry = archive
             .by_index(index)
@@ -633,7 +724,10 @@ pub fn extract_zip(
             fs::create_dir_all(parent)?;
         }
 
-        let mut output = File::create(&destination)?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination)?;
 
         let copied = io::copy(&mut entry.by_ref().take(MAX_FILE_BYTES + 1), &mut output)?;
 
@@ -644,7 +738,21 @@ pub fn extract_zip(
         }
     }
 
-    verify_package(target, trust, source)
+    let package = verify_package(target, trust, source)?;
+    let mut signed: BTreeSet<String> = package
+        .manifest
+        .files
+        .iter()
+        .map(|file| file.path.to_ascii_lowercase())
+        .collect();
+    signed.insert(MANIFEST_FILE.to_ascii_lowercase());
+    signed.insert(SIGNATURE_FILE.to_ascii_lowercase());
+    if signed != names {
+        return Err(ManifestError::Invalid(
+            "archive contains files not listed in the signed manifest".into(),
+        ));
+    }
+    Ok(package)
 }
 
 /// Resolve the manifest + signature into the JSON used by the UI.
@@ -716,6 +824,47 @@ mod tests {
             manifest.file(FileRole::RuntimeHelper).unwrap().path,
             "linux/workspace-helper"
         );
+    }
+
+    #[test]
+    fn portable_release_paths_reject_windows_aliases_on_all_hosts() {
+        for path in [
+            "wrapped/C:evil",
+            "folder/file:stream",
+            "folder//file",
+            "folder/./file",
+            "CON",
+            "folder/LPT9.txt",
+            "folder/COM¹.txt",
+            "folder/file.",
+            "folder/file ",
+            "folder/../file",
+            "a\\b",
+            "folder/?file",
+            "/root",
+        ] {
+            assert!(validate_relative_path(path).is_err(), "{path}");
+        }
+        assert!(validate_relative_path("linux/workspace-egress").is_ok());
+    }
+
+    #[test]
+    fn unsafe_wrapped_archive_is_rejected_before_extracting_any_file() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("bad.zip");
+        let target = temp.path().join("out");
+        let (_, trust) = generated_key();
+        let mut writer = zip::ZipWriter::new(File::create(&package).unwrap());
+        for name in ["wrapped/valid.txt", "wrapped/C:evil"] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"fixture").unwrap();
+        }
+        writer.finish().unwrap();
+        assert!(extract_zip(&package, &target, &trust, "test".into()).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
     }
 
     #[test]
@@ -809,22 +958,23 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
 
+        fs::create_dir(root.join("linux")).unwrap();
         fs::write(root.join("workspace.exe"), b"binary").unwrap();
-        fs::write(root.join("linux-workspace-helper"), b"helper").unwrap();
-        fs::write(root.join("linux-workspace-egress"), b"egress").unwrap();
+        fs::write(root.join("linux/workspace-helper"), b"helper").unwrap();
+        fs::write(root.join("linux/workspace-egress"), b"egress").unwrap();
 
         let mut manifest = manifest_json(
             "0.2.0",
             &[
                 file("workspace.exe", "windows_binary", &sha256_hex(b"binary"), 6),
                 file(
-                    "linux-workspace-helper",
+                    "linux/workspace-helper",
                     "runtime_helper",
                     &sha256_hex(b"helper"),
                     6,
                 ),
                 file(
-                    "linux-workspace-egress",
+                    "linux/workspace-egress",
                     "runtime_egress",
                     &sha256_hex(b"egress"),
                     6,

@@ -162,7 +162,8 @@ fn parse_report(project_id: u32, output: &str) -> Result<Option<QuotaUsage>, Run
             .map_err(|_| RuntimeError::Protocol("unexpected quota report value".into()))
     };
 
-    let reported = value(0)? as u32;
+    let reported = u32::try_from(value(0)?)
+        .map_err(|_| RuntimeError::Protocol("quota report project id is out of range".into()))?;
 
     if reported != project_id {
         return Err(RuntimeError::Protocol(
@@ -250,6 +251,8 @@ mod tests {
         // Regression: a shifted column used to surface the soft inode limit as
         // `used_files` while `hard_files` silently became zero.
         assert!(parse_report(1020, "1021 0 0 0 2097152 200 200").is_err());
+        // 2^32 + 1020 must not wrap to the requested project id.
+        assert!(parse_report(1020, "4294968316 0 0 0 2097152 200 200").is_err());
     }
 
     #[test]

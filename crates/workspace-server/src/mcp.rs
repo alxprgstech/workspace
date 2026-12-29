@@ -18,6 +18,7 @@ use workspace_core::config::McpConfig;
 
 /// Services the MCP gateway exposes to tools.
 pub struct GatewayServices {
+    pub(crate) admission: crate::native_operator::Gate,
     pub schema_version: u32,
     pub runtime: Arc<workspace_runtime::status::RuntimeMonitor>,
     pub workspaces: Option<Arc<crate::workspaces::Manager>>,
@@ -25,6 +26,7 @@ pub struct GatewayServices {
     pub downloader: Option<Arc<crate::import::Downloader>>,
     pub artifacts: Option<Arc<crate::artifacts::Artifacts>>,
     pub jobs: Option<Arc<crate::jobs::Executor>>,
+    pub dependency_cache: Option<Arc<crate::dependency_cache::Cache>>,
 }
 
 impl GatewayServices {
@@ -36,12 +38,14 @@ impl GatewayServices {
     ) -> Self {
         Self {
             schema_version,
+            admission: crate::native_operator::Gate::default(),
             runtime,
             workspaces: None,
             jobs: None,
             files: None,
             artifacts: None,
             downloader: None,
+            dependency_cache: None,
         }
     }
 }

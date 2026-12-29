@@ -125,7 +125,6 @@ async fn update_status(State(state): State<Arc<UpdateHttpState>>, request: Reque
 
             if let Some(object) = value.as_object_mut() {
                 object.insert("admin".into(), json!(true));
-                object.insert("update_supported".into(), json!(cfg!(windows)));
             }
 
             Json(value).into_response()
@@ -148,13 +147,15 @@ async fn update_check(State(state): State<Arc<UpdateHttpState>>, request: Reques
 
     match super::check(&config, &config_path, &options).await {
         Ok(report) => {
-            super::audit_event(
-                &config,
-                &config_path,
-                "update.check",
-                &actor,
-                &report.status,
-            );
+            if super::internal_updater_supported() {
+                super::audit_event(
+                    &config,
+                    &config_path,
+                    "update.check",
+                    &actor,
+                    &report.status,
+                );
+            }
 
             Json(report).into_response()
         }

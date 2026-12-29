@@ -39,6 +39,7 @@ const NAV: NavEntry[] = [
   { page: 'workspaces', icon: Folder, key: 'nav.workspaces' },
   { page: 'jobs', icon: Terminal, key: 'nav.jobs' },
   { page: 'files', icon: FileIcon, key: 'nav.files' },
+  { page: 'dependency-cache', icon: Database, key: 'nav.dependencyCache' },
   { page: 'artifacts', icon: Database, key: 'nav.artifacts' },
   { page: 'settings', icon: Settings, key: 'nav.settings' },
   // Administrator-only: the server rejects the API for every other role.

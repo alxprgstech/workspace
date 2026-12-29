@@ -12,6 +12,7 @@ export const PAGES = [
   'jobs',
   'files',
   'artifacts',
+  'dependency-cache',
   'settings',
   'updates',
 ] as const

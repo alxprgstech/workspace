@@ -22,7 +22,26 @@ pub struct Config {
     #[serde(default)]
     pub runtime: Option<RuntimeConfig>,
     #[serde(default)]
+    pub dependency_cache: DependencyCacheConfig,
+    #[serde(default)]
     pub update: UpdateConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DependencyCacheConfig {
+    pub max_mib: u64,
+    pub max_entries: u32,
+    pub ttl_seconds: u64,
+}
+impl Default for DependencyCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_mib: 5120,
+            max_entries: 10000,
+            ttl_seconds: 30 * 86400,
+        }
+    }
 }
 
 /// Where a release package comes from.
@@ -496,6 +515,15 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.dependency_cache.max_mib == 0
+            || self.dependency_cache.max_mib > 1_048_576
+            || self.dependency_cache.max_entries == 0
+            || self.dependency_cache.max_entries > 100_000
+            || self.dependency_cache.ttl_seconds == 0
+        {
+            return Err(ConfigError::Validation("invalid dependency_cache limits"));
+        }
+
         if self.server.listen.port() == 0 {
             return Err(ConfigError::Validation(
                 "server.listen must use a non-zero port",

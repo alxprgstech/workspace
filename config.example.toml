@@ -92,3 +92,9 @@ level = "info"
 # health_timeout_seconds = 120
 # reserve_free_mib = 512
 # restart = true
+
+# Public registry artifacts only; never mounted into a workspace.
+[dependency_cache]
+max_mib = 5120
+max_entries = 10000
+ttl_seconds = 2592000

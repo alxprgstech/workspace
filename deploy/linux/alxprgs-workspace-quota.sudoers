@@ -1,0 +1,4 @@
+# Install via visudo -cf and root:root 0440. Do not grant generic sudo or
+# Docker system socket access; the helper strictly validates its own argv.
+Defaults:alxworkspace !requiretty,env_reset,secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
+alxworkspace ALL=(root) NOPASSWD: /usr/sbin/alxprgs-quota

@@ -1,0 +1,22 @@
+# Install as a dedicated user's systemd --user unit. Never as root.
+[Unit]
+Description=ALXPRGS Workspace control plane
+Wants=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/alxprgs-workspace/control
+ExecStart=/srv/alxprgs-workspace/bin/workspace --config /etc/alxprgs-workspace/config.toml serve
+EnvironmentFile=/etc/alxprgs-workspace/secrets.env
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=180s
+KillSignal=SIGTERM
+# NoNewPrivileges would prevent the only permitted sudo quota helper.
+# Do not put Docker's user daemon inside this unit's resource cgroup.
+# Root-owned paths, no generic sudo and the dedicated UID are mandatory.
+
+[Install]
+WantedBy=default.target
