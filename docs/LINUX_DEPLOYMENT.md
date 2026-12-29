@@ -69,3 +69,16 @@ signed update, invalid signature refusal, rollback/full restore,
 cold host reboot/rootless services, real quota hard-limit/inode probe и live SSO
 с изоляцией MP/SSO — **NOT VERIFIED**; нужны согласованные владелец и стенд.
 Не запускайте production или release ради этой документации.
+
+### Local Linux release trust admission
+
+Before compile, the Linux release entry executes the quota parser/deployment
+regression and release guard tests. Use the repository Rust 1.100.0 toolchain
+and Node.js 24; compiler override environments are refused. Build and TEST
+packaging do not accept a production key. A stable package requires the existing
+Workspace-specific key, a regular owner-owned file (0400 or 0600, one link) outside
+the checkout, and independent verification against the embedded public key.
+A locally signed stable ZIP is not GitHub verified-CI provenance; do not forge
+GITHUB_* variables, dispatch paid Actions, or replace a live runtime to bypass CTL.
+Native verified-CI requires a real protected main-push run and separately approved
+signing environment. Test package must fail production key verification.

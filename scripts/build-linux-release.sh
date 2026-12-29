@@ -28,8 +28,12 @@ if [[ "$phase" != package ]]; then
   [[ "$mode" == false && -z "${PACKAGE_KEY:-}" ]] || { echo "First build without any signing key; then use package phase" >&2; exit 2; }
 fi
 if [[ "$mode" == true ]]; then
-  [[ -n "${PACKAGE_KEY:-}" && -f "$PACKAGE_KEY" ]] || { echo "Explicit signing key required" >&2; exit 2; }
+  [[ -n "${PACKAGE_KEY:-}" && -f "$PACKAGE_KEY" && ! -L "$PACKAGE_KEY" ]] || { echo "Explicit regular private signing key required" >&2; exit 2; }
   key=$(realpath -- "$PACKAGE_KEY")
+  repo=$(pwd -P)
+  [[ "$key" != "$repo" && "$key" != "$repo/"* ]] || { echo "Signing key must be outside repository" >&2; exit 2; }
+  key_meta=$(stat -c '%u:%a:%h' -- "$key")
+  [[ "$key_meta" == "$EUID:600:1" || "$key_meta" == "$EUID:400:1" ]] || { echo "Signing key must be private, owned and single-linked" >&2; exit 2; }
 else
   [[ -z "${PACKAGE_KEY:-}" ]] || { echo "TEST must not use a production key" >&2; exit 2; }
 fi
@@ -40,6 +44,15 @@ export WORKSPACE_BUILD_SHA="$sha"
 export WORKSPACE_BUILD_TIME="unix:$SOURCE_DATE_EPOCH"
 export RUSTFLAGS="-C target-cpu=x86-64"
 if [[ "$phase" != package ]]; then
+  # The target CPU baseline must not be overridden by Cargo environment
+  # variables that take precedence over RUSTFLAGS or bypass our pinned rustc.
+  for override in CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS; do
+    [[ ! -v "$override" ]] || { echo "Release compiler override refused: $override" >&2; exit 2; }
+  done
+  [[ "$(rustc --version)" == "rustc 1.100.0 "* ]] || { echo "Rust 1.100.0 required" >&2; exit 2; }
+  [[ "$(node --version)" == v24.* ]] || { echo "Node.js 24 required" >&2; exit 2; }
+  python3 -I -B scripts/test-linux-deployment.py
+  python3 -I -B scripts/test-linux-release-guards.py
   npm --prefix web ci --no-audit --no-fund
   npm --prefix web run typecheck
   npm --prefix web run build
