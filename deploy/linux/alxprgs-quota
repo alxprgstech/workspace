@@ -122,24 +122,67 @@ def assign(root, name, uid, project):
         os.close(fd)
 
 
+# quota-tools emits a stable machine-readable header for -P -n -O csv
+# without --human-readable. -p makes both grace fields raw timestamps (0
+# when inactive); -v includes records having limits but zero usage.
+# https://sources.debian.org/src/quota/4.09-1/repquota.c/
+REPORT_HEADER = (
+    "Project,BlockStatus,FileStatus,BlockUsed,BlockSoftLimit,BlockHardLimit,"
+    "BlockGrace,FileUsed,FileSoftLimit,FileHardLimit,FileGrace"
+)
+U64_MAX = (1 << 64) - 1
+
+
+def report_uint(value, limit=U64_MAX):
+    if not re.fullmatch(r"[0-9]{1,20}", value):
+        fail("invalid quota report number")
+    number = int(value)
+    if number > limit:
+        fail("quota report number out of range")
+    return number
+
+
 def parse_report(report, project):
-    rows = []
-    for line in report.splitlines():
-        fields = line.split()
-        if not fields or fields[0] not in (str(project), "#" + str(project)):
-            continue
-        if len(fields) > 1 and re.fullmatch(r"[-+]{2}", fields[1]):
-            fields.pop(1)
-        if len(fields) not in (7, 8, 9):
-            fail("invalid quota report")
-        numbers = fields[1:4] + fields[-3:]
-        if not all(re.fullmatch(r"[0-9]+", n) for n in numbers):
-            fail("invalid quota report")
-        used, soft, hard, used_files, soft_files, hard_files = map(int, numbers)
-        rows.append(f"{project} {used*1024} {used_files} {soft*1024} {hard*1024} {soft_files} {hard_files}")
-    if len(rows) > 1:
-        fail("ambiguous quota report")
-    return rows[0] if rows else "none"
+    lines = report.splitlines()
+    if not lines or lines[0] != REPORT_HEADER:
+        fail("invalid quota report header")
+    seen = set()
+    result = "none"
+    for line in lines[1:]:
+        fields = line.split(",")
+        if len(fields) != 11 or not re.fullmatch(r"#(?:0|[1-9][0-9]{0,9})", fields[0]):
+            fail("invalid quota report row")
+        identifier = report_uint(fields[0][1:], (1 << 32) - 1)
+        if identifier in seen:
+            fail("ambiguous quota report")
+        seen.add(identifier)
+        if any(s not in ("ok", "soft", "hard") for s in fields[1:3]):
+            fail("invalid quota report status")
+        # Parse grace independently, never use a variable-length tail. Reject
+        # unit/format changes and values that would overflow the Rust u64 ABI.
+        used, soft, hard = (report_uint(n, U64_MAX // 1024) for n in fields[3:6])
+        report_uint(fields[6])
+        used_files, soft_files, hard_files = (report_uint(n) for n in fields[7:10])
+        report_uint(fields[10])
+        if identifier == project:
+            result = (
+                f"{identifier} {used*1024} {used_files} {soft*1024} "
+                f"{hard*1024} {soft_files} {hard_files}"
+            )
+    return result
+
+
+def read_report(project):
+    # Some quota-tools scan failures return exit 0 with diagnostics; do not
+    # accept a partial report or a warning as a successful quota observation.
+    result = subprocess.run(
+        ["/usr/sbin/repquota", "-P", "-n", "-v", "-p", "-O", "csv", ROOT],
+        env=ENV, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=30,
+    )
+    if result.stderr:
+        fail("quota report emitted diagnostics")
+    return parse_report(result.stdout, project)
 
 
 def execute(argv):
@@ -155,7 +198,7 @@ def execute(argv):
         if op == "assign":
             assign(fd, payload, account.pw_uid, project)
         elif op == "show":
-            print(parse_report(run(["/usr/sbin/repquota", "-P", "-n", ROOT]), project))
+            print(read_report(project))
         else:
             blocks, files = (0, 0) if op == "clear" else ((payload[0] + 1023)//1024, payload[1])
             run(["/usr/sbin/setquota", "-P", str(project), str(blocks), str(blocks),
